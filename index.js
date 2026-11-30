@@ -1,54 +1,122 @@
-const express = require('express');
-const cors = require('cors');
-const axios = require('axios');
-require('dotenv').config();
+const express = require("express");
+const cors = require("cors");
+const admin = require("firebase-admin");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-
-app.use(cors({ origin: '*', methods: ['GET', 'POST'] }));
+app.use(cors());
 app.use(express.json());
 
-const isProduction = process.env.CASHFREE_ENVIRONMENT === 'PRODUCTION';
-const BASE_URL = isProduction 
-    ? 'https://api.cashfree.com/pg' 
-    : 'https://sandbox.cashfree.com/pg';
+// 1. Initialize Firebase Admin SDK
+if (!admin.apps.length) {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    if (serviceAccount.private_key) {
+        serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
+    }
+    admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount)
+    });
+}
+const adminDb = admin.firestore();
 
-const cashfreeHeaders = {
-    'x-client-id': process.env.CASHFREE_APP_ID,
-    'x-client-secret': process.env.CASHFREE_SECRET_KEY,
-    'x-api-version': '2023-08-01',
-    'Content-Type': 'application/json',
-    'Accept': 'application/json'
-};
+// Cashfree Credentials from Render Environment Variables
+const CASHFREE_APP_ID = process.env.CASHFREE_APP_ID;
+const CASHFREE_SECRET_KEY = process.env.CASHFREE_SECRET_KEY;
+const CASHFREE_API_VERSION = "2025-01-01";
 
-app.post('/api/create-order', async (req, res) => {
+// Health check route
+app.get("/", (req, res) => {
+    res.send("Mangalore Movies Backend is Running!");
+});
+
+// 2. Create Cashfree Order Route
+app.post("/api/create-order", async (req, res) => {
     try {
         const { order_id, order_amount, customer_details, order_meta } = req.body;
-        const response = await axios.post(`${BASE_URL}/orders`, {
-            order_id, order_amount, order_currency: "INR", customer_details, order_meta
-        }, { headers: cashfreeHeaders });
 
-        res.status(200).json(response.data);
-    } catch (error) {
-        console.error("Error:", error.response ? error.response.data : error.message);
-        res.status(500).json({ success: false, message: "Failed", error: error.response ? error.response.data : error.message });
+        const response = await fetch("https://api.cashfree.com/pg/orders", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-client-id": CASHFREE_APP_ID,
+                "x-client-secret": CASHFREE_SECRET_KEY,
+                "x-api-version": CASHFREE_API_VERSION
+            },
+            body: JSON.stringify({
+                order_id,
+                order_amount,
+                order_currency: "INR",
+                customer_details,
+                order_meta
+            })
+        });
+
+        const data = await response.json();
+        return res.status(response.status).json(data);
+    } catch (err) {
+        console.error("Create order error:", err);
+        return res.status(500).json({ message: err.message });
     }
 });
 
-app.get('/api/verify-payment/:order_id', async (req, res) => {
+// 3. Verify Payment & Activate Premium in Firestore
+app.post("/api/verify-payment", async (req, res) => {
     try {
-        const response = await axios.get(`${BASE_URL}/orders/${req.params.order_id}`, { headers: cashfreeHeaders });
-        res.status(200).json(response.data);
-    } catch (error) {
-        res.status(500).json({ success: false, message: "Failed", error: error.response ? error.response.data : error.message });
+        const { order_id, uid, planType } = req.body;
+
+        if (!order_id || !uid) {
+            return res.status(400).json({
+                success: false,
+                message: "Missing order_id or uid"
+            });
+        }
+
+        // Verify order status directly with Cashfree Production API
+        const cfResponse = await fetch(
+            `https://api.cashfree.com/pg/orders/${encodeURIComponent(order_id)}`,
+            {
+                method: "GET",
+                headers: {
+                    "x-client-id": CASHFREE_APP_ID,
+                    "x-client-secret": CASHFREE_SECRET_KEY,
+                    "x-api-version": CASHFREE_API_VERSION
+                }
+            }
+        );
+
+        const orderData = await cfResponse.json();
+
+        if (!cfResponse.ok || orderData.order_status !== "PAID") {
+            return res.status(400).json({
+                success: false,
+                message: `Payment not confirmed yet (Status: ${orderData.order_status || "UNKNOWN"})`
+            });
+        }
+
+        // Activate Premium in Firestore (Admin SDK bypasses client rules safely)
+        await adminDb.collection("users").doc(uid).set(
+            {
+                status: "active",
+                planType: planType || "1_year",
+                premiumStart: Date.now(),
+                lastOrderId: order_id
+            },
+            { merge: true }
+        );
+
+        return res.json({
+            success: true,
+            message: "Premium activated successfully"
+        });
+    } catch (err) {
+        console.error("Verify payment error:", err);
+        return res.status(500).json({
+            success: false,
+            message: err.message
+        });
     }
 });
 
-app.get('/', (req, res) => {
-    res.send("Mangalore Movies Payment Backend is running securely!");
-});
-
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
+    console.log(`Server running on port ${PORT}`);
 });
