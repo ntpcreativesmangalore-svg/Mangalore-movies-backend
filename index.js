@@ -97,4 +97,46 @@ app.post("/api/admin/plans",auth,adminOnly,async(req,res)=>{
  await db.doc("settings/subscription").set(d,{merge:true});res.json({success:true,plans:await plans()});
  }catch(e){res.status(500).json({message:e.message});}
 });
+
+const jobs=db.collection("notification_jobs");
+function releaseTime(m){if(!m.scheduleDate)return 0;const v=String(m.scheduleDate);return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/.test(v)?v:v+"+05:30");}
+app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
+ try{
+ const id=req.body.movieId, mode=req.body.mode;
+ if(typeof id!=="string"||!id||id.includes("/")||!["now","release"].includes(mode))return res.status(400).json({message:"Invalid content or mode"});
+ const m=(await db.collection("movies").doc(id).get()).data();if(!m)return res.status(404).json({message:"Content not found"});
+ const release=releaseTime(m);if(!Number.isFinite(release))return res.status(400).json({message:"Invalid release date"});
+ if(mode==="now"&&release>Date.now())return res.status(400).json({message:"Content is not available yet"});
+ const due=Math.max(Date.now(),release);
+ const ref=mode==="release"?jobs.doc("release_"+id):jobs.doc();
+ await db.runTransaction(async t=>{const old=await t.get(ref);if(old.exists&&["sent","sending"].includes(old.data().status))throw Error("Release notification already sent or processing");t.set(ref,{movieId:id,due,status:"pending",createdAt:Date.now()});});
+ res.json({success:true,message:"Notification queued",jobId:ref.id});
+ }catch(e){res.status(400).json({message:e.message});}
+});
+let polling=false;
+async function dispatchNotifications(){
+ if(polling)return;polling=true;
+ try{
+ const q=await jobs.where("due","<=",Date.now()).orderBy("due").limit(100).get();
+ for(const d of q.docs){
+ if(d.data().status!=="pending")continue;
+ const claimed=await db.runTransaction(async t=>{const x=await t.get(d.ref);if(!x.exists||x.data().status!=="pending")return false;t.update(d.ref,{status:"sending"});return true;});
+ if(!claimed)continue;
+ try{
+ const id=d.data().movieId,m=(await db.collection("movies").doc(id).get()).data();
+ if(!m){await d.ref.delete();continue;}
+ const release=releaseTime(m);if(!Number.isFinite(release))throw Error("Invalid release date");
+ if(release>Date.now()){await d.ref.update({status:"pending",due:release});continue;}
+ const slug=String(m.title||"movie").trim().replace(/\s+/g,"-").toLowerCase()||"movie";
+ const watchUrl="mangaloremovies://movie/"+encodeURIComponent(slug)+"?id="+encodeURIComponent(id);
+ const imageUrl=[m.trailerThumb,m.tuluImg,m.tvSliderImg].find(x=>typeof x==="string"&&x.startsWith("https://"))||"";
+ const messageId=await admin.messaging().send({topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:String(m.title||"Mangalore Movies"),body:"Now available! Watch on Mangalore Movies.",imageUrl,watchUrl,notificationId:d.id}});
+ await d.ref.update({status:"sent",messageId,sentAt:Date.now(),due:admin.firestore.FieldValue.delete()});
+ }catch(e){await d.ref.update({status:"failed",error:String(e.message).slice(0,500),due:admin.firestore.FieldValue.delete()});}
+ }
+ }catch(e){console.error("Notification dispatch:",e.message);}finally{polling=false;}
+}
+setInterval(dispatchNotifications,30000);
+dispatchNotifications();
+
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
