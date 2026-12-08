@@ -179,8 +179,9 @@ app.post("/api/support/device",auth,wrap(async(req,res)=>{
 }));
 app.post("/api/support/tickets",auth,wrap(async(req,res)=>{
  const category=clean(req.body.category,80),text=clean(req.body.text,3000);if(!category||!text)return res.sendStatus(400);
- const ref=tickets.doc();await ref.set({uid:req.user.uid,email:req.user.email||"",category,status:"open",created:Date.now(),messages:[{role:"user",text},{role:"admin",text:"Thank you. Our support team will reply soon."}]});
- res.json({id:ref.id});telegram("Ticket "+ref.id+"\n"+category+"\n"+text+"\nReply: /reply "+ref.id+" your message\nClose: /close "+ref.id).catch(e=>console.error(e.message));
+ const sale={};if(category==="Sell Your Content"){for(const key of ["producer", "company", "mobile", "whatsapp", "movie", "language", "genre", "year", "duration", "price", "trailer", "screener", "rights"])sale[key]=clean(req.body.sale?.[key],300);if(!sale.producer||!sale.movie||!/^\+?[0-9]{10,15}$/.test(sale.mobile))return res.status(400).json({message:"Producer, movie and valid mobile required"});}
+ const ref=tickets.doc();await ref.set({sale,uid:req.user.uid,email:req.user.email||"",category,status:"open",created:Date.now(),messages:[{role:"user",text},{role:"admin",text:"Thank you. Our support team will reply soon."}]});
+ res.json({id:ref.id});telegram("Ticket "+ref.id+"\n"+category+"\n"+text+"\n"+Object.entries(sale).map(([k,v])=>k+": "+v).join("\n").slice(0,650)+"\nReply: /reply "+ref.id+" your message\nClose: /close "+ref.id).catch(e=>console.error(e.message));
 }));
 app.get("/api/support/tickets",auth,wrap(async(req,res)=>{
  const q=await tickets.where("uid","==",req.user.uid).get();res.json(q.docs.filter(d=>visible(d.data())).map(d=>({id:d.id,...d.data()})));
@@ -221,5 +222,17 @@ app.post("/api/support/telegram",async(req,res)=>{
 });
 async function clearSupport(){const q=await tickets.where("closedAt","<=",Date.now()-86400000).limit(400).get();const batch=db.batch();q.docs.forEach(d=>batch.delete(d.ref));if(q.size)await batch.commit();}
 setInterval(()=>clearSupport().catch(console.error),60000);
+
+
+app.post("/api/download/authorize",auth,wrap(async(req,res)=>{
+ const id=clean(req.body.movieId,100);if(!/^[A-Za-z0-9_-]+$/.test(id))return res.sendStatus(400);
+ const m=(await db.collection("movies").doc(id).get()).data();
+ const now=Date.now();if(!m||m.downloadEnabled!==true||m.isSeries||!Number.isFinite(releaseTime(m))||releaseTime(m)>now)return res.sendStatus(403);
+ const url=String(m.downloadUrl||"");let u;try{u=new URL(url)}catch{return res.sendStatus(400)}
+ if(u.protocol!=="https:"||u.username||u.password||!u.pathname.toLowerCase().endsWith(".mp4"))return res.sendStatus(400);
+ let expiry=now+7*86400000;
+ if(m.isPremium!==false){const d=(await db.doc("users/"+req.user.uid).get()).data()||{};const start=typeof d.premiumStart==="number"?d.premiumStart:(d.premiumStart?.toMillis?.()||0);const end=Number(d.premiumExpiry)||start+(d.planType==="1_year"?365:30)*86400000;if(d.status!=="active"||end<=now)return res.sendStatus(403);expiry=Math.min(expiry,end);}
+ res.json({id,uid:req.user.uid,title:String(m.title||"Movie"),url,expiry,issued:now});
+}));
 
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
