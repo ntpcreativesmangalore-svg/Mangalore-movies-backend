@@ -168,10 +168,10 @@ async function telegram(text){
 }
 async function emailReply(email){
  if(!email||!/^[^\r\n]+@[^\r\n]+$/.test(email)||!process.env.GMAIL_REFRESH_TOKEN)return;
- const r=await fetch("https://oauth2.googleapis.com/token",{method:"POST",body:new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,client_secret:process.env.GMAIL_CLIENT_SECRET,refresh_token:process.env.GMAIL_REFRESH_TOKEN,grant_type:"refresh_token"})});
+ const r=await fetch("https://oauth2.googleapis.com/token",{method:"POST",body:new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,client_secret:process.env.GMAIL_CLIENT_SECRET,refresh_token:process.env.GMAIL_REFRESH_TOKEN,grant_type:"refresh_token"}),signal:AbortSignal.timeout(10000)});
  const d=await r.json();if(!r.ok)throw Error("Gmail authorization failed");
  const raw=Buffer.from("To: "+email+"\r\nSubject: Mangalore Movies support reply\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nYou have a new support reply. Open Help & Support in the app.").toString("base64url");
- const sent=await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",{method:"POST",headers:{Authorization:"Bearer "+d.access_token,"Content-Type":"application/json"},body:JSON.stringify({raw})});if(!sent.ok)throw Error("Email delivery failed");
+ const sent=await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",{method:"POST",headers:{Authorization:"Bearer "+d.access_token,"Content-Type":"application/json"},body:JSON.stringify({raw}),signal:AbortSignal.timeout(10000)});if(!sent.ok)throw Error("Email delivery failed");
 }
 app.post("/api/support/device",auth,wrap(async(req,res)=>{
  const token=clean(req.body.token,4096);if(!token) return res.sendStatus(400);
@@ -188,26 +188,37 @@ app.get("/api/support/tickets",auth,wrap(async(req,res)=>{
 app.get("/api/admin/support",auth,adminOnly,wrap(async(req,res)=>{
  const q=await tickets.limit(500).get();res.json(q.docs.filter(d=>visible(d.data())).map(d=>({id:d.id,...d.data()})));
 }));
-async function supportReply(id,text,close){
+async function supportReply(id,text,close,updateId){
  if(!/^[A-Za-z0-9_-]{1,100}$/.test(id))throw Error("Invalid ticket");
  const ref=tickets.doc(id);
- const t=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d||d.status!=="open"||d.messages.length>=100)throw Error("Ticket unavailable");
- tx.update(ref,{messages:[...d.messages,{role:"admin",text:close?"Ticket closed.":text}],...(close?{status:"closed",closedAt:Date.now(),expiresAt:new Date(Date.now()+86400000)}:{})});return d;});
+ const t=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d)throw Error("Ticket not found"); if(updateId&&d.telegramUpdates?.includes(updateId))return null; if(d.status!=="open")throw Error("Ticket already closed"); if(!Array.isArray(d.messages))throw Error("Invalid ticket messages"); if(d.messages.length>=100)throw Error("Ticket message limit reached");
+ tx.update(ref,{...(updateId?{telegramUpdates:admin.firestore.FieldValue.arrayUnion(updateId)}:{}),messages:[...d.messages,{role:"admin",text:close?"Ticket closed.":text}],...(close?{status:"closed",closedAt:Date.now(),expiresAt:new Date(Date.now()+86400000)}:{})});return d;});
+ if(!t)return;
  const q=await devices.where("uid","==",t.uid).get();
  await Promise.allSettled(q.docs.map(d=>admin.messaging().send({token:d.data().token,android:{priority:"high",ttl:3600000},data:{title:"Mangalore Movies Support",body:"Open the app to view your ticket.",watchUrl:"mangaloremovies://support/"+id,ownerUid:t.uid,notificationId:crypto.randomUUID()}})));
- await emailReply(t.email).catch(e=>console.error(e.message));
+ void emailReply(t.email).catch(e=>console.error(e.message));
 }
 app.post("/api/admin/support/:id",auth,adminOnly,wrap(async(req,res)=>{
  const text=clean(req.body.text,3000),close=req.body.close===true;if(!close&&!text)return res.sendStatus(400);
  await supportReply(req.params.id,text,close);res.json({success:true});
 }));
-app.post("/api/support/telegram",wrap(async(req,res)=>{
+app.post("/api/support/telegram",async(req,res)=>{
  if(!process.env.TELEGRAM_WEBHOOK_SECRET||req.get("X-Telegram-Bot-Api-Secret-Token")!==process.env.TELEGRAM_WEBHOOK_SECRET)return res.sendStatus(403);
- const m=req.body.message;if(String(m?.chat?.id)!==process.env.TELEGRAM_ADMIN_CHAT_ID||m?.chat?.type!=="private")return res.sendStatus(403);
- const match=String(m.text||"").match(/^\/(reply|close)\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
- if(match&&(match[1]==="close"||match[3]))await supportReply(match[2],clean(match[3],3000),match[1]==="close");
+ const m=req.body.message;
+ if(!m)return res.sendStatus(200);
+ if(String(m.chat?.id)!==String(process.env.TELEGRAM_ADMIN_CHAT_ID||"").trim()||m.chat?.type!=="private")return res.sendStatus(200);
+ const match=String(m.text||"").trim().match(/^\/(reply|close)(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
+ let response;
+ try{
+ if(!match||(match[1]==="reply"&&!clean(match[3],3000)))response="Use /reply TICKET_ID your message or /close TICKET_ID";
+ else {
+ await supportReply(match[2],clean(match[3],3000),match[1]==="close",String(req.body.update_id));
+ response=(match[1]==="close"?"Ticket closed successfully":"Reply saved successfully")+"\\nTicket: "+match[2];
+ }
+ }catch(e){console.error("Telegram support:",e.message);response="Unable to process ticket: "+e.message;}
  res.sendStatus(200);
-}));
+ try{await telegram(response);}catch(e){console.error("Telegram confirmation:",e.message);}
+});
 async function clearSupport(){const q=await tickets.where("closedAt","<=",Date.now()-86400000).limit(400).get();const batch=db.batch();q.docs.forEach(d=>batch.delete(d.ref));if(q.size)await batch.commit();}
 setInterval(()=>clearSupport().catch(console.error),60000);
 
