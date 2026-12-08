@@ -113,6 +113,19 @@ app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
  res.json({success:true,message:"Notification queued",jobId:ref.id});
  }catch(e){res.status(400).json({message:e.message});}
 });
+app.post("/api/admin/messages",auth,adminOnly,async(req,res)=>{
+ try{
+ const {kind,title,body,imageUrl="",mode,schedule}=req.body||{};
+ if(!["Announcement","Subscription offer","Maintenance alert","Festival wishes"].includes(kind)||typeof title!=="string"||!title.trim()||title.length>100||typeof body!=="string"||!body.trim()||body.length>500||!["now","later"].includes(mode)||typeof imageUrl!=="string"||imageUrl.length>1000)return res.status(400).json({message:"Invalid message"});
+ if(imageUrl){let u;try{u=new URL(imageUrl);}catch{return res.status(400).json({message:"Invalid image URL"});}if(u.protocol!=="https:"||u.username||u.password)return res.status(400).json({message:"Use a public HTTPS image URL"});}
+ const due=mode==="now"?Date.now():Date.parse(String(schedule)+"+05:30");
+ if(!Number.isFinite(due)||(mode==="later"&&due<=Date.now()))return res.status(400).json({message:"Choose a future IST time"});
+ const ref=jobs.doc();await ref.set({type:"custom",kind,title:title.trim(),body:body.trim(),imageUrl,due,status:"pending",createdAt:Date.now(),createdBy:req.user.uid});
+ res.json({success:true,jobId:ref.id});
+ if(mode==="now")void dispatchNotifications();
+ }catch(e){console.error("Custom message:",e.message);res.status(500).json({message:"Unable to queue message"});}
+});
+
 let polling=false;
 async function dispatchNotifications(){
  if(polling)return;polling=true;
@@ -123,6 +136,11 @@ async function dispatchNotifications(){
  const claimed=await db.runTransaction(async t=>{const x=await t.get(d.ref);if(!x.exists||x.data().status!=="pending")return false;t.update(d.ref,{status:"sending"});return true;});
  if(!claimed)continue;
  try{
+ if(d.data().type==="custom"){
+ const j=d.data();
+ const messageId=await admin.messaging().send({topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:j.title,body:j.body,imageUrl:j.imageUrl||"",watchUrl:"",notificationId:d.id}});
+ await d.ref.update({status:"sent",messageId,sentAt:Date.now(),due:admin.firestore.FieldValue.delete()});continue;
+ }
  const id=d.data().movieId,m=(await db.collection("movies").doc(id).get()).data();
  if(!m){await d.ref.delete();continue;}
  const release=releaseTime(m);if(!Number.isFinite(release))throw Error("Invalid release date");
