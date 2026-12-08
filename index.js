@@ -229,7 +229,7 @@ app.post("/api/download/authorize",auth,wrap(async(req,res)=>{
  const m=(await db.collection("movies").doc(id).get()).data();
  const now=Date.now();if(!m||m.downloadEnabled!==true||m.isSeries||!Number.isFinite(releaseTime(m))||releaseTime(m)>now)return res.sendStatus(403);
  const url=String(m.downloadUrl||"");let u;try{u=new URL(url)}catch{return res.sendStatus(400)}
- if(u.protocol!=="https:"||u.username||u.password||!u.pathname.toLowerCase().endsWith(".mp4"))return res.sendStatus(400);
+ if(u.protocol!=="https:"||u.username||u.password||! /\.(mp4|m3u8)$/i.test(u.pathname))return res.sendStatus(400);
  let expiry=now+7*86400000;
  if(m.isPremium!==false){const d=(await db.doc("users/"+req.user.uid).get()).data()||{};const start=typeof d.premiumStart==="number"?d.premiumStart:(d.premiumStart?.toMillis?.()||0);const end=Number(d.premiumExpiry)||start+(d.planType==="1_year"?365:30)*86400000;if(d.status!=="active"||end<=now)return res.sendStatus(403);expiry=Math.min(expiry,end);}
  res.json({id,uid:req.user.uid,title:String(m.title||"Movie"),url,expiry,issued:now});
