@@ -248,6 +248,8 @@ app.post("/api/order-summary/:id",async(req,res)=>{
  }catch(e){res.status(500).json({message:"Order details unavailable"});}
 });
 const shareBase="https://mangaloremovies.online";
+const apkDownload="https://mangaloremovesautoupdate.netlify.app/downloads/MANGALORE_MOVIES.apk";
+app.get("/get-app",(req,res)=>{res.set("Cache-Control","no-store");res.redirect(302,apkDownload);});
 const esc=v=>String(v||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 app.get(["/share/:id","/movie/:slug/:id"],async(req,res)=>{
  try{
@@ -257,9 +259,11 @@ app.get(["/share/:id","/movie/:slug/:id"],async(req,res)=>{
  const title=esc(m.title||"Movie"), img=esc([m.tuluImg,m.trailerThumb,m.tvSliderImg,m.bgImg,m.posterImg].find(v=>typeof v==="string"&&/^https:\/\//i.test(v))||"");
  const slug=String(m.title||"Movie").trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"-").replace(/^-+|-+$/g,"")||"movie";
  const link=shareBase+"/movie/"+encodeURIComponent(slug)+"/"+id;
- const deep="intent://movie/content?id="+id+"#Intent;scheme=mangaloremovies;package=com.mangaloremovies.app;end";
- const download="https://mangaloremovesautoupdate.netlify.app/update.json";
- res.set("Cache-Control","no-store").type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Mangalore Movies</title><meta property="og:title" content="${title} | Mangalore Movies"><meta property="og:description" content="Watch exclusively in the Mangalore Movies app."><meta property="og:image" content="${img}"><meta property="og:url" content="${link}"><meta name="twitter:card" content="summary_large_image"></head><body style="background:#101522;color:white;font:16px system-ui;text-align:center;padding:24px"><main style="max-width:560px;margin:auto"><h2>Mangalore Movies</h2><img src="${img}" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:12px"><h1>${title}</h1><p>Watch exclusively in the app.</p><a style="display:block;background:#1769e8;color:white;padding:15px;border-radius:10px;text-decoration:none" href="${deep}">Open Movie in App</a><p><a id="download" style="color:#82b8ff" href="${download}">Get the App</a></p><script>fetch(${JSON.stringify(download)},{cache:"no-store"}).then(r=>r.json()).then(d=>{if(typeof d.apkUrl==="string"&&d.apkUrl.startsWith("https://"))document.getElementById("download").href=d.apkUrl}).catch(()=>{});</script></main></body></html>`);
+ const deep="intent://movie/content?id="+id+"#Intent;scheme=mangaloremovies;S.browser_fallback_url="+encodeURIComponent(link+"?install=1")+";end";
+ const download=apkDownload;
+ const description=esc(String(m.desc||m.description||"Watch exclusively on Mangalore Movies.").slice(0,300));
+ const install=req.query.install==="1";
+ res.set("Cache-Control","no-store").type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Mangalore Movies</title><meta property="og:type" content="website"><meta property="og:site_name" content="Mangalore Movies"><meta property="og:title" content="Watch ${title} on Mangalore Movies"><meta property="og:description" content="${description}"><meta property="og:image" content="${img}"><meta property="og:url" content="${link}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="Watch ${title} on Mangalore Movies"><meta name="twitter:description" content="${description}"><meta name="twitter:image" content="${img}"><link rel="canonical" href="${link}"></head><body style="background:#101522;color:white;font:16px system-ui;text-align:center;padding:24px"><main style="max-width:560px;margin:auto"><h2>Mangalore Movies</h2><img src="${img}" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:12px"><h1>${title}</h1><p>${description}</p>${install?'<p>Please install Mangalore Movies to watch this movie.</p>':''}<a style="display:block;background:#1769e8;color:white;padding:15px;border-radius:10px;text-decoration:none" href="${install?download:deep}">${install?"Get App (APK)":"Open Movie in App"}</a><p><a id="download" style="color:#82b8ff" href="${download}">Download App (APK)</a></p></main></body></html>`);
  }catch(e){res.sendStatus(503);}
 });
 app.get("/.well-known/assetlinks.json",(req,res)=>{
