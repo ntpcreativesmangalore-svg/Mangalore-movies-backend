@@ -19,7 +19,7 @@ async function cf(path, body) {
 }
 async function plans(){
  const d=(await db.doc("settings/subscription").get()).data()||{};
- const price=(v,f)=>{const n=Number(v??f);if(!Number.isFinite(n)||n<1||n>100000||Math.round(n*100)/100!==n)throw new Error("Invalid subscription price in Firebase");return n;};
+ const price=(v,f)=>{const n=Number(v);if(!Number.isFinite(n)||n<1||n>100000||Math.round(n*100)/100!==n)throw new Error("Invalid subscription price in Firebase");return n;};
  return {plan1DayName:d.plan1DayName||"Monthly Plan",plan1DayPrice:price(d.plan1DayPrice,25),plan1YearName:d.plan1YearName||"Yearly Plan",plan1YearPrice:price(d.plan1YearPrice,99)};
 }
 async function verify(id){
@@ -66,6 +66,7 @@ app.post("/api/create-order",auth,async(req,res)=>{
  const plan=req.body.planType||req.body.plan;
  if(!["1_day","monthly","1_year"].includes(plan))return res.status(400).json({message:"Select a valid subscription plan"});
  const p=await plans(),year=plan==="1_year",amount=year?p.plan1YearPrice:p.plan1DayPrice;
+ if(req.body.expectedAmount!==undefined && Number(req.body.expectedAmount)!==amount)return res.status(409).json({success:false,message:"Subscription price changed. Please review the new price and retry."});
  const profile=(await db.doc("users/"+req.user.uid).get()).data()||{};
  const phone=String(req.body.customer_details?.customer_phone||profile.mobile||"").replace(/\D/g,"").replace(/^91(?=\d{10}$)/,"");
  if(!/^\d{10}$/.test(phone))return res.status(400).json({message:"Enter a valid 10-digit mobile number"});
@@ -77,6 +78,7 @@ app.post("/api/create-order",auth,async(req,res)=>{
  const backend=(process.env.PUBLIC_BACKEND_URL||process.env.RENDER_EXTERNAL_URL||"").replace(/\/$/,"");
  const c=await cf("/orders",{order_id:id,order_amount:amount,order_currency:"INR",customer_details:{customer_id:req.user.uid,customer_phone:phone,...(req.user.email?{customer_email:req.user.email}:{})},order_meta:{return_url:url,...(backend?{notify_url:backend+"/api/webhook/cashfree"}:{})}});
  if(!c.payment_session_id)throw Error("Cashfree session missing");
+ await ref.update({sessionHash:crypto.createHash("sha256").update(c.payment_session_id).digest("hex")});
  res.json({...c,success:true,order_id:id,order_amount:amount,amount,planType:plan});
  }catch(e){console.error("Create order:",e.message);res.status(502).json({success:false,message:e.message});}
 });
@@ -234,5 +236,35 @@ app.post("/api/download/authorize",auth,wrap(async(req,res)=>{
  if(m.isPremium!==false){const d=(await db.doc("users/"+req.user.uid).get()).data()||{};const start=typeof d.premiumStart==="number"?d.premiumStart:(d.premiumStart?.toMillis?.()||0);const end=Number(d.premiumExpiry)||start+(d.planType==="1_year"?365:30)*86400000;if(d.status!=="active"||end<=now)return res.sendStatus(403);expiry=Math.min(expiry,end);}
  res.json({id,uid:req.user.uid,title:String(m.title||"Movie"),url,expiry,issued:now});
 }));
+
+
+app.post("/api/order-summary/:id",async(req,res)=>{
+ try{
+ const id=req.params.id, session=req.body.session;
+ if(!/^MM_[a-f0-9]{32}$/.test(id)||typeof session!=="string"||session.length>4096)return res.sendStatus(400);
+ const o=(await db.doc("payment_orders/"+id).get()).data();
+ if(!o||o.sessionHash!==crypto.createHash("sha256").update(session).digest("hex"))return res.status(403).json({message:"Please start a new payment from the app."});
+ res.set("Cache-Control","no-store").json({success:true,amount:o.amount,planType:o.planType});
+ }catch(e){res.status(500).json({message:"Order details unavailable"});}
+});
+const shareBase="https://mangaloremovies.online";
+const esc=v=>String(v||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+app.get(["/share/:id","/movie/:slug/:id"],async(req,res)=>{
+ try{
+ const id=req.params.id;if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))return res.sendStatus(404);
+ const m=(await db.doc("movies/"+id).get()).data();
+ if(!m||!Number.isFinite(releaseTime(m))||releaseTime(m)>Date.now())return res.sendStatus(404);
+ const title=esc(m.title||"Movie"), img=esc([m.tuluImg,m.trailerThumb,m.tvSliderImg,m.bgImg,m.posterImg].find(v=>typeof v==="string"&&/^https:\/\//i.test(v))||"");
+ const slug=String(m.title||"Movie").trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"-").replace(/^-+|-+$/g,"")||"movie";
+ const link=shareBase+"/movie/"+encodeURIComponent(slug)+"/"+id;
+ const deep="intent://movie/content?id="+id+"#Intent;scheme=mangaloremovies;package=com.mangaloremovies.app;end";
+ const download="https://mangaloremovesautoupdate.netlify.app/update.json";
+ res.set("Cache-Control","no-store").type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | Mangalore Movies</title><meta property="og:title" content="${title} | Mangalore Movies"><meta property="og:description" content="Watch exclusively in the Mangalore Movies app."><meta property="og:image" content="${img}"><meta property="og:url" content="${link}"><meta name="twitter:card" content="summary_large_image"></head><body style="background:#101522;color:white;font:16px system-ui;text-align:center;padding:24px"><main style="max-width:560px;margin:auto"><h2>Mangalore Movies</h2><img src="${img}" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:12px"><h1>${title}</h1><p>Watch exclusively in the app.</p><a style="display:block;background:#1769e8;color:white;padding:15px;border-radius:10px;text-decoration:none" href="${deep}">Open Movie in App</a><p><a id="download" style="color:#82b8ff" href="${download}">Get the App</a></p><script>fetch(${JSON.stringify(download)},{cache:"no-store"}).then(r=>r.json()).then(d=>{if(typeof d.apkUrl==="string"&&d.apkUrl.startsWith("https://"))document.getElementById("download").href=d.apkUrl}).catch(()=>{});</script></main></body></html>`);
+ }catch(e){res.sendStatus(503);}
+});
+app.get("/.well-known/assetlinks.json",(req,res)=>{
+ const fingerprints=(process.env.ANDROID_SHA256_FINGERPRINTS||"").split(",").map(x=>x.trim()).filter(x=>/^(?:[A-Fa-f0-9]{2}:){31}[A-Fa-f0-9]{2}$/.test(x));
+ res.json(fingerprints.length?[{relation:["delegate_permission/common.handle_all_urls"],target:{namespace:"android_app",package_name:"com.mangaloremovies.app",sha256_cert_fingerprints:fingerprints}}]:[]);
+});
 
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
