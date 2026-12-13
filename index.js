@@ -275,4 +275,5 @@ app.get("/.well-known/assetlinks.json",(req,res)=>{
 const mobileHash=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)?crypto.createHash('sha256').update(s).digest('hex'):null;
 app.post('/api/session/claim',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const name=String(req.body.name||'Android mobile').slice(0,100);await db.collection('mobile_sessions').doc(req.user.uid).set({hash,name,loginAt:Date.now()});res.json({active:true,name});}catch(e){res.sendStatus(503);}});
 app.post('/api/session/check',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const d=(await db.collection('mobile_sessions').doc(req.user.uid).get()).data();res.set('Cache-Control','no-store').json({active:!!d&&d.hash===hash,name:d?.hash===hash?d.name:null,loginAt:d?.hash===hash?d.loginAt:null});}catch(e){res.sendStatus(503);}});
+require("./movie-info")(app,db,auth);
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
