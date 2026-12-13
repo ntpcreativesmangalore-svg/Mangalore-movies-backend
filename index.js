@@ -163,9 +163,9 @@ dispatchNotifications();
 const tickets=db.collection("support_tickets"), devices=db.collection("support_devices");
 const wrap=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){console.error("Support:",e.message);res.status(400).json({message:"Support request failed"});}};
 const clean=(v,n)=>typeof v==="string"?v.trim().slice(0,n):"";
-const visible=t=>!t.closedAt||Date.now()-t.closedAt<86400000;
+const visible=t=>t.status!=="closed"&&!t.closedAt;
 async function telegram(text){
- if(!process.env.TELEGRAM_BOT_TOKEN||!process.env.TELEGRAM_ADMIN_CHAT_ID)return;
+ if(!process.env.TELEGRAM_BOT_TOKEN||!process.env.TELEGRAM_ADMIN_CHAT_ID)throw Error("Telegram not configured");
  const r=await fetch("https://api.telegram.org/bot"+process.env.TELEGRAM_BOT_TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:process.env.TELEGRAM_ADMIN_CHAT_ID,text}),signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error("Telegram delivery failed");
 }
 async function emailReply(email){
@@ -181,21 +181,21 @@ app.post("/api/support/device",auth,wrap(async(req,res)=>{
 }));
 app.post("/api/support/tickets",auth,wrap(async(req,res)=>{
  const category=clean(req.body.category,80),text=clean(req.body.text,3000);if(!category||!text)return res.sendStatus(400);
- const sale={};if(category==="Sell Your Content"){for(const key of ["producer", "company", "mobile", "whatsapp", "movie", "language", "genre", "year", "duration", "price", "trailer", "screener", "rights"])sale[key]=clean(req.body.sale?.[key],300);if(!sale.producer||!sale.movie||!/^\+?[0-9]{10,15}$/.test(sale.mobile))return res.status(400).json({message:"Producer, movie and valid mobile required"});}
- const ref=tickets.doc();await ref.set({sale,uid:req.user.uid,email:req.user.email||"",category,status:"open",created:Date.now(),messages:[{role:"user",text},{role:"admin",text:"Thank you. Our support team will reply soon."}]});
- res.json({id:ref.id});telegram("Ticket "+ref.id+"\n"+category+"\n"+text+"\n"+Object.entries(sale).map(([k,v])=>k+": "+v).join("\n").slice(0,650)+"\nReply: /reply "+ref.id+" your message\nClose: /close "+ref.id).catch(e=>console.error(e.message));
+ const sale={};if(category==="Sell Your Content"){for(const key of ["producer", "company", "mobile", "whatsapp", "email", "movie", "contentType", "language", "genre", "year", "duration", "price", "trailer", "screener", "rights"])sale[key]=clean(req.body.sale?.[key],300);sale.mobile=sale.mobile.replace(/[\s()-]/g,"");if(!sale.producer||!sale.movie||!/^\+?[0-9]{10,15}$/.test(sale.mobile))return res.status(400).json({message:"Producer, movie and valid mobile required"});}
+ const ref=await db.runTransaction(async tx=>{const counter=db.doc("support_meta/ticket_counter");const snap=await tx.get(counter);const n=Math.max(10000,Number(snap.data()?.last)||0)+1;const ref=tickets.doc(String(n));const existing=await tx.get(ref);if(existing.exists)throw Error("Ticket counter conflict");tx.set(counter,{last:n});tx.set(ref,{sale,uid:req.user.uid,email:req.user.email||"",category,status:"open",created:Date.now(),telegramStatus:"pending",messages:[{role:"user",text},{role:"admin",text:"Thank you. Our support team will reply soon."}]});return ref;});
+ res.json({id:ref.id});void deliverTicket(ref).catch(e=>console.error("Ticket delivery:",e.message));
 }));
 app.get("/api/support/tickets",auth,wrap(async(req,res)=>{
  const q=await tickets.where("uid","==",req.user.uid).get();res.json(q.docs.filter(d=>visible(d.data())).map(d=>({id:d.id,...d.data()})));
 }));
 app.get("/api/admin/support",auth,adminOnly,wrap(async(req,res)=>{
- const q=await tickets.limit(500).get();res.json(q.docs.filter(d=>visible(d.data())).map(d=>({id:d.id,...d.data()})));
+ const q=await tickets.limit(500).get();res.json(q.docs.map(d=>({id:d.id,...d.data()})));
 }));
 async function supportReply(id,text,close,updateId){
  if(!/^[A-Za-z0-9_-]{1,100}$/.test(id))throw Error("Invalid ticket");
  const ref=tickets.doc(id);
- const t=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d)throw Error("Ticket not found"); if(updateId&&d.telegramUpdates?.includes(updateId))return null; if(d.status!=="open")throw Error("Ticket already closed"); if(!Array.isArray(d.messages))throw Error("Invalid ticket messages"); if(d.messages.length>=100)throw Error("Ticket message limit reached");
- tx.update(ref,{...(updateId?{telegramUpdates:admin.firestore.FieldValue.arrayUnion(updateId)}:{}),messages:[...d.messages,{role:"admin",text:close?"Ticket closed.":text}],...(close?{status:"closed",closedAt:Date.now(),expiresAt:new Date(Date.now()+86400000)}:{})});return d;});
+ const t=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d)throw Error("Ticket not found"); if(updateId&&d.telegramUpdates?.includes(updateId))return null; if(d.status!=="open")throw Error("Ticket already closed"); if(!Array.isArray(d.messages))throw Error("Invalid ticket messages"); if(!close&&d.messages.length>=100)throw Error("Ticket message limit reached");
+ tx.update(ref,{...(updateId?{telegramUpdates:admin.firestore.FieldValue.arrayUnion(updateId)}:{}),messages:[...d.messages,{role:"admin",text:close?"Ticket closed.":text}],...(close?{status:"closed",closedAt:Date.now()}:{})});return d;});
  if(!t)return;
  const q=await devices.where("uid","==",t.uid).get();
  await Promise.allSettled(q.docs.map(d=>admin.messaging().send({token:d.data().token,android:{priority:"high",ttl:3600000},data:{title:"Mangalore Movies Support",body:"Open the app to view your ticket.",watchUrl:"mangaloremovies://support/"+id,ownerUid:t.uid,notificationId:crypto.randomUUID()}})));
@@ -210,20 +210,22 @@ app.post("/api/support/telegram",async(req,res)=>{
  const m=req.body.message;
  if(!m)return res.sendStatus(200);
  if(String(m.chat?.id)!==String(process.env.TELEGRAM_ADMIN_CHAT_ID||"").trim()||m.chat?.type!=="private")return res.sendStatus(200);
- const match=String(m.text||"").trim().match(/^\/(reply|close)(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
+ const match=String(m.text||"").trim().match(/^\/(reply_ticket|replay_ticekts|reply_tickets|close_ticket|reply|close|ticket)(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
  let response;
  try{
- if(!match||(match[1]==="reply"&&!clean(match[3],3000)))response="Use /reply TICKET_ID your message or /close TICKET_ID";
+ if(/^\/open_tickets(?:@[A-Za-z0-9_]+)?$/.test(String(m.text||"").trim())){const q=await tickets.where("status","==","open").limit(30).get();response=q.docs.map(d=>"#"+d.id+" — "+d.data().category).join("\n")||"No open tickets";}
+ else if(match?.[1]==="ticket"){const d=await tickets.doc(match[2]).get();response=d.exists?("#"+d.id+" — "+d.data().status+"\n"+d.data().category+"\n"+(d.data().messages||[]).map(x=>x.role+": "+x.text).join("\n")).slice(0,3900):"Ticket not found";}
+ else if(!match||(!match[1].startsWith("close")&&!clean(match[3],3000)))response="Use /reply_ticket NUMBER message or /close_ticket NUMBER";
  else {
- await supportReply(match[2],clean(match[3],3000),match[1]==="close",String(req.body.update_id));
- response=(match[1]==="close"?"Ticket closed successfully":"Reply saved successfully")+"\\nTicket: "+match[2];
+ await supportReply(match[2],clean(match[3],3000),match[1].startsWith("close"),String(req.body.update_id));
+ response=(match[1].startsWith("close")?"Ticket closed successfully":"Reply saved successfully")+"\nTicket: "+match[2];
  }
  }catch(e){console.error("Telegram support:",e.message);response="Unable to process ticket: "+e.message;}
  res.sendStatus(200);
  try{await telegram(response);}catch(e){console.error("Telegram confirmation:",e.message);}
 });
-async function clearSupport(){const q=await tickets.where("closedAt","<=",Date.now()-86400000).limit(400).get();const batch=db.batch();q.docs.forEach(d=>batch.delete(d.ref));if(q.size)await batch.commit();}
-setInterval(()=>clearSupport().catch(console.error),60000);
+async function deliverTicket(ref){const claimed=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d||d.telegramStatus==="sent"||(d.telegramLease||0)>Date.now())return null;tx.update(ref,{telegramLease:Date.now()+120000});return d;});if(!claimed)return;try{await telegram("Ticket #"+ref.id+"\n"+claimed.category+"\n"+claimed.messages[0].text.slice(0,1500)+"\n"+Object.entries(claimed.sale||{}).map(([k,v])=>k+": "+v).join("\n").slice(0,1800)+"\n/reply_ticket "+ref.id+" your message\n/close_ticket "+ref.id);await ref.update({telegramStatus:"sent",telegramLease:0});}catch(e){await ref.update({telegramStatus:"pending",telegramLease:Date.now()+60000});throw e;}}
+let supportRetry=false;setInterval(async()=>{if(supportRetry)return;supportRetry=true;try{const q=await tickets.where("telegramStatus","==","pending").limit(30).get();await Promise.allSettled(q.docs.map(d=>deliverTicket(d.ref)));}catch(e){console.error("Support retry:",e.message);}finally{supportRetry=false;}},60000);
 
 
 app.post("/api/download/authorize",auth,wrap(async(req,res)=>{
