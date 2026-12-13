@@ -210,21 +210,23 @@ app.post("/api/support/telegram",async(req,res)=>{
  const m=req.body.message;
  if(!m)return res.sendStatus(200);
  if(String(m.chat?.id)!==String(process.env.TELEGRAM_ADMIN_CHAT_ID||"").trim()||m.chat?.type!=="private")return res.sendStatus(200);
- const match=String(m.text||"").trim().match(/^\/(reply_ticket|replay_ticekts|reply_tickets|close_ticket|reply|close|ticket)(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
+ const command=String(m.text||"").trim();
+ const short=command.match(/^\/(reply|close)_(\d+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?$/);
+ const match=short||command.match(/^\/(reply_ticket|replay_ticekts|reply_tickets|close_ticket|reply|close|ticket)(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)(?:\s+([\s\S]+))?$/);
  let response;
  try{
- if(/^\/open_tickets(?:@[A-Za-z0-9_]+)?$/.test(String(m.text||"").trim())){const q=await tickets.where("status","==","open").limit(30).get();response=q.docs.map(d=>"#"+d.id+" — "+d.data().category).join("\n")||"No open tickets";}
- else if(match?.[1]==="ticket"){const d=await tickets.doc(match[2]).get();response=d.exists?("#"+d.id+" — "+d.data().status+"\n"+d.data().category+"\n"+(d.data().messages||[]).map(x=>x.role+": "+x.text).join("\n")).slice(0,3900):"Ticket not found";}
- else if(!match||(!match[1].startsWith("close")&&!clean(match[3],3000)))response="Use /reply_ticket NUMBER message or /close_ticket NUMBER";
+ if(/^\/open_tickets(?:@[A-Za-z0-9_]+)?$/.test(String(m.text||"").trim())){const q=await tickets.where("status","==","open").limit(30).get();response=q.docs.map(d=>d.id+" — "+d.data().category).join("\n")||"No open tickets";}
+ else if(match?.[1]==="ticket"){const d=await tickets.doc(match[2]).get();response=d.exists?(d.id+" — "+d.data().status+"\n"+d.data().category+"\n"+(d.data().messages||[]).map(x=>x.role+": "+x.text).join("\n")).slice(0,3900):"Ticket not found";}
+ else if(!match||(!match[1].startsWith("close")&&!clean(match[3],3000)))response="Use /reply_10001 message or /close_10001";
  else {
  await supportReply(match[2],clean(match[3],3000),match[1].startsWith("close"),String(req.body.update_id));
- response=(match[1].startsWith("close")?"Ticket closed successfully":"Reply saved successfully")+"\nTicket: "+match[2];
+ response=(match[1].startsWith("close")?"Ticket closed successfully":"Reply saved successfully")+"\n"+match[2];
  }
  }catch(e){console.error("Telegram support:",e.message);response="Unable to process ticket: "+e.message;}
  res.sendStatus(200);
  try{await telegram(response);}catch(e){console.error("Telegram confirmation:",e.message);}
 });
-async function deliverTicket(ref){const claimed=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d||d.telegramStatus==="sent"||(d.telegramLease||0)>Date.now())return null;tx.update(ref,{telegramLease:Date.now()+120000});return d;});if(!claimed)return;try{await telegram("Ticket #"+ref.id+"\n"+claimed.category+"\n"+claimed.messages[0].text.slice(0,1500)+"\n"+Object.entries(claimed.sale||{}).map(([k,v])=>k+": "+v).join("\n").slice(0,1800)+"\n/reply_ticket "+ref.id+" your message\n/close_ticket "+ref.id);await ref.update({telegramStatus:"sent",telegramLease:0});}catch(e){await ref.update({telegramStatus:"pending",telegramLease:Date.now()+60000});throw e;}}
+async function deliverTicket(ref){const claimed=await db.runTransaction(async tx=>{const d=(await tx.get(ref)).data();if(!d||d.telegramStatus==="sent"||(d.telegramLease||0)>Date.now())return null;tx.update(ref,{telegramLease:Date.now()+120000});return d;});if(!claimed)return;try{await telegram(ref.id+"\n"+claimed.category+"\n"+claimed.messages[0].text.slice(0,1500)+"\n"+Object.entries(claimed.sale||{}).map(([k,v])=>k+": "+v).join("\n").slice(0,1800)+"\n/reply_"+ref.id+" your message\n/close_"+ref.id);await ref.update({telegramStatus:"sent",telegramLease:0});}catch(e){await ref.update({telegramStatus:"pending",telegramLease:Date.now()+60000});throw e;}}
 let supportRetry=false;setInterval(async()=>{if(supportRetry)return;supportRetry=true;try{const q=await tickets.where("telegramStatus","==","pending").limit(30).get();await Promise.allSettled(q.docs.map(d=>deliverTicket(d.ref)));}catch(e){console.error("Support retry:",e.message);}finally{supportRetry=false;}},60000);
 
 
