@@ -17,10 +17,22 @@ async function cf(path, body) {
  const r=await fetch(base+path,{method:body?"POST":"GET",headers:{"Content-Type":"application/json","x-client-id":process.env.CASHFREE_APP_ID,"x-client-secret":process.env.CASHFREE_SECRET_KEY,"x-api-version":process.env.CASHFREE_API_VERSION||"2025-01-01"},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(25000)});
  const d=await r.json(); if(!r.ok) throw new Error(d.message||"Cashfree request failed"); return d;
 }
-async function plans(){
- const d=(await db.doc("settings/subscription").get()).data()||{};
- const price=(v,f)=>{const n=Number(v);if(!Number.isFinite(n)||n<1||n>100000||Math.round(n*100)/100!==n)throw new Error("Invalid subscription price in Firebase");return n;};
- return {plan1DayName:d.plan1DayName||"Monthly Plan",plan1DayPrice:price(d.plan1DayPrice,25),plan1YearName:d.plan1YearName||"Yearly Plan",plan1YearPrice:price(d.plan1YearPrice,99)};
+const defaultPlans = [{"id": "basic", "name": "Basic", "price": 25, "months": 6, "quality": 480, "devices": 1, "tv": false, "ads": false}, {"id": "premium", "name": "Premium", "price": 35, "months": 6, "quality": 720, "devices": 2, "tv": true, "ads": false}, {"id": "gold", "name": "Premium Gold", "price": 60, "months": 12, "quality": 0, "devices": 3, "tv": true, "ads": false}];
+function validatePlans(items){if(!Array.isArray(items)||items.length!==3)throw Error('Three plans required');return defaultPlans.map(base=>{const p=items.find(x=>x.id===base.id);if(!p||typeof p.name!=='string'||!p.name.trim()||p.name.length>60||!Number.isFinite(p.price)||p.price<1||p.price>100000||Math.round(p.price*100)!==p.price*100||!Number.isInteger(p.months)||p.months<1||p.months>60||![0,360,480,720,1080,2160].includes(p.quality)||!Number.isInteger(p.devices)||p.devices<1||p.devices>10||typeof p.tv!=='boolean'||typeof p.ads!=='boolean')throw Error('Invalid plan');return {id:base.id,name:p.name,price:p.price,months:p.months,quality:p.quality,devices:p.devices,tv:p.tv,ads:p.ads};});}
+async function plans(){const d=(await db.doc('settings/subscription').get()).data()||{};return {tiers:validatePlans(d.tiers||defaultPlans),upgradesEnabled:d.upgradesEnabled!==false};}
+const DAY=86400000;
+async function upgradeQuotes(uid){
+ const config=await plans(), d=(await db.doc('users/'+uid).get()).data()||{}, now=Date.now(), expiry=Number(d.premiumExpiry)||0;
+ const active=d.status==='active'&&expiry>now;
+ if(!active)return {active:false,quotes:[]};
+ const rank=['basic','premium','gold'], index=rank.indexOf(d.planType);
+ if(!config.upgradesEnabled||index<0||index===2)return {active:true,quotes:[],message:'No eligible upgrades'};
+ const orderId=d.lastPaymentOrderId||d.lastOrderId;
+ if(!orderId)return {active:true,quotes:[],message:'Original payment record unavailable. Contact support.'};
+ const o=(await db.doc('payment_orders/'+orderId).get()).data();
+ if(!o||o.uid!==uid||o.status!=='ACTIVE'||o.planType!==d.planType||!Number.isFinite(o.amount)||!(o.days>0))return {active:true,quotes:[],message:'Original payment record unavailable. Contact support.'};
+ const remaining=Math.max(0,expiry-now), credit=Math.round((o.subscriptionValue??o.amount)*100*Math.min(1,remaining/(o.days*DAY)))/100;
+ return {active:true,quotes:config.tiers.filter(p=>rank.indexOf(p.id)>index).map(p=>({planType:p.id,price:p.price,credit:Math.min(credit,p.price),amount:Math.max(1,Math.round((p.price-credit)*100)/100),remainingDays:Math.ceil(remaining/DAY),sourceOrder:orderId,sourceExpiry:expiry}))};
 }
 async function verify(id){
  if(typeof id!=="string"||!/^[A-Za-z0-9_-]{1,64}$/.test(id))throw new Error("Invalid order ID");
@@ -36,8 +48,9 @@ async function verify(id){
  const now=Date.now();const oldStart=typeof d.premiumStart==="number"?d.premiumStart:(d.premiumStart?.toMillis?.()||0);
  const legacyDuration=d.planType==="1_year"?365:30;
  const oldExpiry=Number(d.premiumExpiry)||oldStart+legacyDuration*86400000;
- const expiry=Math.max(now,d.status==="active"?oldExpiry:0)+o.days*86400000;
- t.set(u,{status:"active",planType:o.planType,premiumStart:now,premiumExpiry:expiry,lastOrderId:id,lastPaymentOrderId:id},{merge:true});
+ if(o.upgrade && ((d.lastPaymentOrderId||d.lastOrderId)!==o.upgrade.sourceOrder||oldExpiry!==o.upgrade.sourceExpiry)) {t.set(ref,{status:'REVIEW_REQUIRED',reason:'Subscription changed after upgrade order'},{merge:true});return;}
+ const expiry=(o.upgrade?now:Math.max(now,d.status==="active"?oldExpiry:0))+o.days*DAY;
+ t.set(u,{status:"active",planType:o.planType,premiumStart:now,premiumExpiry:expiry,lastOrderId:id,lastPaymentOrderId:id,...(o.entitlements?{entitlements:o.entitlements}:{})},{merge:true});
  t.set(ref,{status:"ACTIVE",premiumExpiry:expiry,activatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
  });
 }
@@ -61,18 +74,21 @@ async function auth(req,res,next){
  try{const token=(req.get("authorization")||"").match(/^Bearer (.+)$/i)?.[1];if(!token)throw Error();req.user=await admin.auth().verifyIdToken(token);next();}
  catch{res.status(401).json({success:false,message:"Sign in again or update your app: Firebase ID token required."});}
 }
+app.get('/api/upgrade-quotes',auth,async(req,res)=>{try{res.set('Cache-Control','no-store').json(await upgradeQuotes(req.user.uid));}catch(e){res.status(500).json({message:'Upgrade quote unavailable'});}});
 app.post("/api/create-order",auth,async(req,res)=>{
  try{
  const plan=req.body.planType||req.body.plan;
- if(!["1_day","monthly","1_year"].includes(plan))return res.status(400).json({message:"Select a valid subscription plan"});
- const p=await plans(),year=plan==="1_year",amount=year?p.plan1YearPrice:p.plan1DayPrice;
- if(req.body.expectedAmount!==undefined && Number(req.body.expectedAmount)!==amount)return res.status(409).json({success:false,message:"Subscription price changed. Please review the new price and retry."});
+ if(!["basic","premium","gold"].includes(plan))return res.status(400).json({message:"Select a valid subscription plan"});
+ const tier=(await plans()).tiers.find(p=>p.id===plan);let amount=tier.price,upgrade=null;
+ const q=await upgradeQuotes(req.user.uid);
+ if(q.active){upgrade=q.quotes.find(x=>x.planType===plan);if(!upgrade)return res.status(409).json({message:q.message||'Select an eligible upgrade'});amount=upgrade.amount;}
+ if(req.body.expectedAmount!==undefined && Math.abs(Number(req.body.expectedAmount)-amount)>0.01)return res.status(409).json({success:false,message:"Subscription price changed. Please review the new price and retry."});
  const profile=(await db.doc("users/"+req.user.uid).get()).data()||{};
  const phone=String(req.body.customer_details?.customer_phone||profile.mobile||"").replace(/\D/g,"").replace(/^91(?=\d{10}$)/,"");
  if(!/^\d{10}$/.test(phone))return res.status(400).json({message:"Enter a valid 10-digit mobile number"});
  const id="MM_"+crypto.randomBytes(16).toString("hex");
  const ref=db.doc("payment_orders/"+id);
- await ref.set({uid:req.user.uid,planType:plan,amount,days:year?365:30,status:"PENDING",createdAt:admin.firestore.FieldValue.serverTimestamp()});
+ await ref.set({uid:req.user.uid,planType:plan,amount,days:tier.months===12?365:tier.months*30,entitlements:tier,subscriptionValue:tier.price,...(upgrade?{upgrade}:{}),status:"PENDING",createdAt:admin.firestore.FieldValue.serverTimestamp()});
  const page=process.env.PAYMENT_PAGE_URL||"https://mangaloretv.netlify.app/payment.html";
  const url=page+(page.includes("?")?"&":"?")+"order_id="+id;
  const backend=(process.env.PUBLIC_BACKEND_URL||process.env.RENDER_EXTERNAL_URL||"").replace(/\/$/,"");
@@ -83,7 +99,7 @@ app.post("/api/create-order",auth,async(req,res)=>{
  }catch(e){console.error("Create order:",e.message);res.status(502).json({success:false,message:e.message});}
 });
 app.post("/api/verify-payment",async(req,res)=>{
- try{await verify(req.body.order_id);res.json({success:true,message:"Premium activated successfully"});}
+ try{await verify(req.body.order_id);if((await db.doc("payment_orders/"+req.body.order_id).get()).data()?.status!=="ACTIVE")throw Error("Payment received; contact support for activation review");res.json({success:true,message:"Premium activated successfully"});}
  catch(e){res.status(400).json({success:false,message:e.message});}
 });
 function adminOnly(req,res,next){
@@ -94,9 +110,7 @@ function adminOnly(req,res,next){
 app.get("/api/admin/plans",auth,adminOnly,async(req,res)=>{try{res.json({success:true,plans:await plans()});}catch(e){res.status(500).json({message:e.message});}});
 app.post("/api/admin/plans",auth,adminOnly,async(req,res)=>{
  try{
- const d={};for(const k of ["plan1DayPrice","plan1YearPrice"]){const n=Number(req.body[k]);if(!Number.isFinite(n)||n<1||n>100000||Math.round(n*100)/100!==n)return res.status(400).json({message:"Invalid price"});d[k]=n;}
- for(const k of ["plan1DayName","plan1YearName"])if(req.body[k])d[k]=String(req.body[k]).slice(0,60);
- await db.doc("settings/subscription").set(d,{merge:true});res.json({success:true,plans:await plans()});
+ const tiers=validatePlans(req.body.tiers); await db.doc('settings/subscription').set({tiers,...(typeof req.body.upgradesEnabled==='boolean'?{upgradesEnabled:req.body.upgradesEnabled}:{})},{merge:true});res.json({success:true,plans:await plans()});
  }catch(e){res.status(500).json({message:e.message});}
 });
 
@@ -275,5 +289,4 @@ app.get("/.well-known/assetlinks.json",(req,res)=>{
 const mobileHash=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)?crypto.createHash('sha256').update(s).digest('hex'):null;
 app.post('/api/session/claim',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const name=String(req.body.name||'Android mobile').slice(0,100);await db.collection('mobile_sessions').doc(req.user.uid).set({hash,name,loginAt:Date.now()});res.json({active:true,name});}catch(e){res.sendStatus(503);}});
 app.post('/api/session/check',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const d=(await db.collection('mobile_sessions').doc(req.user.uid).get()).data();res.set('Cache-Control','no-store').json({active:!!d&&d.hash===hash,name:d?.hash===hash?d.name:null,loginAt:d?.hash===hash?d.loginAt:null});}catch(e){res.sendStatus(503);}});
-require("./movie-info")(app,db,auth);
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
