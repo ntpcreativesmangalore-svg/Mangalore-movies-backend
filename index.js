@@ -2,6 +2,8 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const crypto = require("crypto");
+const { OAuth2Client } = require("google-auth-library");
+const googleVerifier = new OAuth2Client();
 const app = express();
 app.use(cors());
 const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -61,6 +63,93 @@ async function auth(req,res,next){
  try{const token=(req.get("authorization")||"").match(/^Bearer (.+)$/i)?.[1];if(!token)throw Error();req.user=await admin.auth().verifyIdToken(token);next();}
  catch{res.status(401).json({success:false,message:"Sign in again or update your app: Firebase ID token required."});}
 }
+// Google sign-in migration. A verified Google ID token is required; never trust a typed email.
+const googleClientId = String(process.env.GOOGLE_WEB_CLIENT_ID || "231087416311-1des285tv9a1df5kg1dp098nt7pfl4jq.apps.googleusercontent.com").trim();
+const noStore = res => res.set("Cache-Control", "no-store");
+const normalizeEmail = s => String(s || "").trim().toLowerCase();
+const googleProvider = u => u?.providerData?.find(p => p.providerId === "google.com");
+const accountBy = async fn => {
+ try { return await fn(); } catch (e) { if (e.code === "auth/user-not-found") return null; throw e; }
+};
+app.post("/api/auth/google-status", async (req, res) => {
+ noStore(res);
+ if (!googleClientId) return res.status(503).json({message:"Google sign-in setup is incomplete. Contact support."});
+ const idToken = req.body?.idToken;
+ if (typeof idToken !== "string" || idToken.length > 12000) return res.status(400).json({message:"Select your Google account again."});
+ let p;
+ try {
+  const ticket = await googleVerifier.verifyIdToken({idToken, audience:googleClientId});
+  p = ticket.getPayload();
+  if (!p?.sub || !p.email || p.email_verified !== true) throw Error("Unverified");
+ } catch (_) { return res.status(401).json({message:"Google account verification failed. Please try again."}); }
+ try {
+  const fa = admin.auth();
+  const [bySubject, byEmail] = await Promise.all([
+   accountBy(() => fa.getUserByProviderUid("google.com", p.sub)),
+   accountBy(() => fa.getUserByEmail(p.email))
+  ]);
+  if (req.body.mode === "link") {
+   const bearer = (req.get("authorization") || "").match(/^Bearer (.+)$/i)?.[1];
+   let old;
+   try { if (!bearer) throw Error(); old = await fa.verifyIdToken(bearer, true); }
+   catch (_) { return res.status(401).json({message:"Sign in to your existing account again."}); }
+   const owner = await fa.getUser(old.uid);
+   if (owner.disabled || normalizeEmail(owner.email) !== normalizeEmail(p.email))
+    return res.status(409).json({message:"Choose the Google account with your existing registered email."});
+   if ((bySubject && bySubject.uid !== owner.uid) || (byEmail && byEmail.uid !== owner.uid) ||
+       (googleProvider(owner) && googleProvider(owner).uid !== p.sub))
+    return res.status(409).json({message:"This Google account belongs to another account. Contact support; your subscription has not changed."});
+   return res.json({ok:true,uid:owner.uid,mode:"link"});
+  }
+  if (bySubject) {
+   if (bySubject.disabled || (byEmail && byEmail.uid !== bySubject.uid))
+    return res.status(409).json({message:"Account conflict. Contact support."});
+   return res.json({ok:true,uid:bySubject.uid,mode:"existing"});
+  }
+  if (byEmail) {
+   if (byEmail.disabled || googleProvider(byEmail)) return res.status(409).json({message:"Account conflict. Contact support."});
+   return res.json({ok:true,mode:"link_required"});
+  }
+  return res.json({ok:true,mode:"new"});
+ } catch (_) { return res.status(503).json({message:"Account verification unavailable. Please retry."}); }
+});
+
+// Contact phone is required, NOT an authenticated/OTP-verified phone credential.
+const validContact = value => {
+ const n = String(value || "").trim();
+ if (/^\d{10}$/.test(n)) return n;
+ if (!/^\+[1-9]\d{7,14}$/.test(n)) return "";
+ if (n.startsWith("+91") && n.length !== 13) return "";
+ return n;
+};
+app.post("/api/auth/profile", auth, async (req, res) => {
+ noStore(res);
+ try {
+  const user = await admin.auth().getUser(req.user.uid);
+  if (user.disabled || !user.emailVerified || !googleProvider(user) ||
+      req.user.firebase?.sign_in_provider !== "google.com")
+   return res.status(403).json({message:"Verify your Google account first."});
+  const ref = db.doc("users/" + user.uid);
+  const hasMobile = Object.prototype.hasOwnProperty.call(req.body || {}, "mobile");
+  const mobile = hasMobile ? validContact(req.body.mobile) : "";
+  if (hasMobile && !mobile) return res.status(400).json({message:"Enter a valid mobile number."});
+  const result = await db.runTransaction(async t => {
+   const snap = await t.get(ref);
+   const existing = validContact(snap.data()?.mobile);
+   if (!hasMobile) return {mobile:existing,requiresMobile:!existing};
+   if (snap.exists) {
+    // Never overwrite name, premium status, expiry, orders, TV linkage or dates.
+    t.update(ref,{mobile,mobileVerified:false});
+   } else {
+    t.set(ref,{name:user.displayName || "Subscriber",email:user.email,mobile,mobileVerified:false,
+      status:"none",planType:"1_year",timestamp:admin.firestore.FieldValue.serverTimestamp()});
+   }
+   return {mobile,requiresMobile:false};
+  });
+  return res.json({ok:true,...result});
+ } catch (_) { return res.status(503).json({message:"Unable to access your profile. Please retry."}); }
+});
+
 app.post("/api/create-order",auth,async(req,res)=>{
  try{
  const plan=req.body.planType||req.body.plan;
