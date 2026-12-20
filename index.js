@@ -64,24 +64,46 @@ async function auth(req,res,next){
  catch{res.status(401).json({success:false,message:"Sign in again or update your app: Firebase ID token required."});}
 }
 // Google sign-in migration. A verified Google ID token is required; never trust a typed email.
-const googleClientId = String(process.env.GOOGLE_WEB_CLIENT_ID || "231087416311-1des285tv9a1df5kg1dp098nt7pfl4jq.apps.googleusercontent.com").trim();
+const googleClientId = String(process.env.GOOGLE_WEB_CLIENT_ID || "231087416311-qedmgn18v65e70hvpl2hcs9rprlsn7u9.apps.googleusercontent.com").trim();
 const noStore = res => res.set("Cache-Control", "no-store");
 const normalizeEmail = s => String(s || "").trim().toLowerCase();
 const googleProvider = u => u?.providerData?.find(p => p.providerId === "google.com");
 const accountBy = async fn => {
  try { return await fn(); } catch (e) { if (e.code === "auth/user-not-found") return null; throw e; }
 };
-app.post("/api/auth/google-status", async (req, res) => {
+// Account linking changes identity only, never the user's UID or entitlements.
+const reservedEmails = new Set([
+ "mangaloredesignmangaloredesign@gmail.com", "manvithchowta@gmail.com",
+ ...String(process.env.ADMIN_EMAILS || "").split(",").map(normalizeEmail).filter(Boolean)
+]);
+const reservedAccount = u => reservedEmails.has(normalizeEmail(u?.email));
+const recentAuth = claims => {
+ const age = Math.floor(Date.now()/1000) - Number(claims?.auth_time);
+ return Number.isFinite(age) && age >= -60 && age <= 600;
+};
+const bearerClaims = async (fa, req) => {
+ const bearer = (req.get("authorization") || "").match(/^Bearer (.+)$/i)?.[1];
+ if (!bearer) throw Error("Missing authentication");
+ return fa.verifyIdToken(bearer, true);
+};
+async function verifiedGoogle(req, res) {
  noStore(res);
- if (!googleClientId) return res.status(503).json({message:"Google sign-in setup is incomplete. Contact support."});
+ if (!googleClientId) { res.status(503).json({message:"Google sign-in setup is incomplete. Contact support."}); return null; }
  const idToken = req.body?.idToken;
- if (typeof idToken !== "string" || idToken.length > 12000) return res.status(400).json({message:"Select your Google account again."});
+ if (typeof idToken !== "string" || !idToken || idToken.length > 12000) { res.status(400).json({message:"Select your Google account again."}); return null; }
  let p;
  try {
   const ticket = await googleVerifier.verifyIdToken({idToken, audience:googleClientId});
   p = ticket.getPayload();
   if (!p?.sub || !p.email || p.email_verified !== true) throw Error("Unverified");
- } catch (_) { return res.status(401).json({message:"Google account verification failed. Please try again."}); }
+ } catch (_) { res.status(401).json({message:"Google account verification failed. Please try again."}); return null; }
+ return p;
+}
+app.post("/api/auth/google-status", async (req, res) => {
+ noStore(res);
+ const p = await verifiedGoogle(req, res);
+ if (!p) return;
+ if (reservedEmails.has(normalizeEmail(p.email))) return res.status(403).json({message:"Admin accounts cannot sign in to the subscriber app."});
  try {
   const fa = admin.auth();
   const [bySubject, byEmail] = await Promise.all([
@@ -89,29 +111,82 @@ app.post("/api/auth/google-status", async (req, res) => {
    accountBy(() => fa.getUserByEmail(p.email))
   ]);
   if (req.body.mode === "link") {
-   const bearer = (req.get("authorization") || "").match(/^Bearer (.+)$/i)?.[1];
    let old;
-   try { if (!bearer) throw Error(); old = await fa.verifyIdToken(bearer, true); }
+   try { old = await bearerClaims(fa, req); }
    catch (_) { return res.status(401).json({message:"Sign in to your existing account again."}); }
    const owner = await fa.getUser(old.uid);
-   if (owner.disabled || normalizeEmail(owner.email) !== normalizeEmail(p.email))
-    return res.status(409).json({message:"Choose the Google account with your existing registered email."});
+   const provider = googleProvider(owner);
+   if (owner.disabled || reservedAccount(owner))
+    return res.status(403).json({message:"This account cannot be linked. Contact support."});
+   if (!recentAuth(old) || (old.firebase?.sign_in_provider !== "password" &&
+       !(old.firebase?.sign_in_provider === "google.com" && provider?.uid === p.sub)))
+    return res.status(401).json({message:"Sign in with your existing password again before linking Google."});
+   // A different verified Google email is allowed, but never take another UID.
    if ((bySubject && bySubject.uid !== owner.uid) || (byEmail && byEmail.uid !== owner.uid) ||
        (googleProvider(owner) && googleProvider(owner).uid !== p.sub))
     return res.status(409).json({message:"This Google account belongs to another account. Contact support; your subscription has not changed."});
-   return res.json({ok:true,uid:owner.uid,mode:"link"});
+   return res.json({ok:true,uid:owner.uid,mode:"link",email:p.email});
   }
   if (bySubject) {
-   if (bySubject.disabled || (byEmail && byEmail.uid !== bySubject.uid))
+   if (bySubject.disabled || reservedAccount(bySubject) || (byEmail && byEmail.uid !== bySubject.uid))
     return res.status(409).json({message:"Account conflict. Contact support."});
    return res.json({ok:true,uid:bySubject.uid,mode:"existing"});
   }
   if (byEmail) {
-   if (byEmail.disabled || googleProvider(byEmail)) return res.status(409).json({message:"Account conflict. Contact support."});
+   if (byEmail.disabled || reservedAccount(byEmail) || googleProvider(byEmail)) return res.status(409).json({message:"Account conflict. Contact support."});
    return res.json({ok:true,mode:"link_required"});
   }
   return res.json({ok:true,mode:"new"});
  } catch (_) { return res.status(503).json({message:"Account verification unavailable. Please retry."}); }
+});
+
+// Finish only after Firebase has actually linked the verified Google subject
+// to the signed-in UID. Repeating the call safely repairs interrupted writes.
+app.post("/api/auth/google-link-complete", async (req, res) => {
+ noStore(res);
+ const p = await verifiedGoogle(req, res);
+ if (!p) return;
+ if (reservedEmails.has(normalizeEmail(p.email)))
+  return res.status(403).json({message:"Admin accounts cannot sign in to the subscriber app."});
+ try {
+  const fa = admin.auth();
+  let claims;
+  try { claims = await bearerClaims(fa, req); }
+  catch (_) { return res.status(401).json({message:"Sign in to Google again to finish linking."}); }
+  if (!recentAuth(claims) || claims.firebase?.sign_in_provider !== "google.com")
+   return res.status(401).json({message:"Sign in to Google again to finish linking."});
+  const owner = await fa.getUser(claims.uid);
+  const provider = googleProvider(owner);
+  if (owner.disabled || reservedAccount(owner) || provider?.uid !== p.sub ||
+      normalizeEmail(provider.email) !== normalizeEmail(p.email))
+   return res.status(403).json({message:"Google account verification failed. Your subscription has not changed."});
+  const [bySubject, byEmail] = await Promise.all([
+   accountBy(() => fa.getUserByProviderUid("google.com", p.sub)),
+   accountBy(() => fa.getUserByEmail(p.email))
+  ]);
+  if (bySubject?.uid !== owner.uid || (byEmail && byEmail.uid !== owner.uid))
+   return res.status(409).json({message:"This Google account belongs to another account. Contact support."});
+  const name = (typeof p.name === "string" ? p.name.trim().slice(0,200) : "") ||
+    provider.displayName || owner.displayName || "Subscriber";
+  const identityChanged = normalizeEmail(owner.email) !== normalizeEmail(p.email) ||
+    !owner.emailVerified || owner.displayName !== name;
+  if (identityChanged) {
+   // Admin SDK enforces email uniqueness even if an account was created concurrently.
+   await fa.updateUser(owner.uid, {email:p.email,emailVerified:true,displayName:name});
+  }
+  const ref = db.doc("users/" + owner.uid);
+  await db.runTransaction(async t => {
+   const snap = await t.get(ref);
+   // Do not create an empty profile here: new users complete their mobile number first.
+   if (snap.exists && (snap.data()?.email !== p.email || snap.data()?.name !== name))
+    t.update(ref,{email:p.email,name});
+  });
+  return res.json({ok:true,uid:owner.uid,email:p.email,name,identityChanged});
+ } catch (e) {
+  if (["auth/email-already-exists","auth/credential-already-in-use"].includes(e.code))
+   return res.status(409).json({message:"This Google email is already in use. Contact support."});
+  return res.status(503).json({message:"Unable to finish linking. Sign in to Google again to retry; your subscription is safe."});
+ }
 });
 
 // Contact phone is required, NOT an authenticated/OTP-verified phone credential.
@@ -126,7 +201,8 @@ app.post("/api/auth/profile", auth, async (req, res) => {
  noStore(res);
  try {
   const user = await admin.auth().getUser(req.user.uid);
-  if (user.disabled || !user.emailVerified || !googleProvider(user) ||
+  if (user.disabled || reservedAccount(user) || !user.emailVerified || !googleProvider(user) ||
+      normalizeEmail(googleProvider(user)?.email) !== normalizeEmail(user.email) ||
       req.user.firebase?.sign_in_provider !== "google.com")
    return res.status(403).json({message:"Verify your Google account first."});
   const ref = db.doc("users/" + user.uid);
@@ -136,10 +212,19 @@ app.post("/api/auth/profile", auth, async (req, res) => {
   const result = await db.runTransaction(async t => {
    const snap = await t.get(ref);
    const existing = validContact(snap.data()?.mobile);
-   if (!hasMobile) return {mobile:existing,requiresMobile:!existing};
+   // Repair the subscriber document after an interrupted identity-only migration.
+   const changes = {};
    if (snap.exists) {
-    // Never overwrite name, premium status, expiry, orders, TV linkage or dates.
-    t.update(ref,{mobile,mobileVerified:false});
+    if (snap.data()?.email !== user.email) changes.email = user.email;
+    if (user.displayName && snap.data()?.name !== user.displayName) changes.name = user.displayName;
+   }
+   if (!hasMobile) {
+    if (Object.keys(changes).length) t.update(ref, changes);
+    return {mobile:existing,requiresMobile:!existing};
+   }
+   if (snap.exists) {
+    // Contact update must not overwrite premium status, expiry, orders, TV linkage or dates.
+    t.update(ref,{...changes,mobile,mobileVerified:false});
    } else {
     t.set(ref,{name:user.displayName || "Subscriber",email:user.email,mobile,mobileVerified:false,
       status:"none",planType:"1_year",timestamp:admin.firestore.FieldValue.serverTimestamp()});
@@ -215,12 +300,50 @@ function notificationActionFields(actions){
  return Array.isArray(actions)?{actionsJson:JSON.stringify(actions)}:{};
 }
 
+// Restore the preset and label from newer and legacy release jobs.
+function releaseActionSpec(j){
+ if(Array.isArray(j.actionSpec))return j.actionSpec;
+ if(!Array.isArray(j.actions))return [{kind:"auto",label:""}];
+ const routeKinds={home:"open",search:"explore",plans:"plans",update:"update",reels:"reels",support:"support",profile:"profile"};
+ return j.actions.slice(0,3).map(a=>{
+  const label=String(a.label||"").slice(0,24),url=String(a.url||"");
+  let kind=Object.keys(MM_ACTIONS).find(k=>MM_ACTIONS[k][0]===label&&k!=="auto");
+  if(!kind||!["mangaloremovies://movie/","mangaloremovies://page/"].some(x=>url.startsWith(x)))kind=url.startsWith("mangaloremovies://movie/")?"watch":(routeKinds[url.replace("mangaloremovies://page/","")]||"open");
+  // Enforce the stored destination instead of trusting a custom label that
+  // happens to equal a different preset.
+  try{const mapped=resolveNotificationActions([{kind,label}],j.movieId,false)[0];if(mapped.url!==url)kind=url.startsWith("mangaloremovies://movie/")?"watch":(routeKinds[url.replace("mangaloremovies://page/","")]||"open");}catch(_){kind="open";}
+  return {kind,label};
+ });
+}
+
 const jobs=db.collection("notification_jobs");
 function releaseTime(m){if(!m.scheduleDate)return 0;const v=String(m.scheduleDate);return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/.test(v)?v:v+"+05:30");}
+app.get("/api/admin/notifications/release/:id",auth,adminOnly,async(req,res)=>{
+ try{
+  const id=req.params.id;
+  if(typeof id!=="string"||!id||id.includes("/")||id.length>200)return res.status(400).json({message:"Invalid content"});
+  const snap=await jobs.doc("release_"+id).get();
+  if(!snap.exists)return res.json({success:true,status:"none",actions:[{kind:"auto",label:""}]});
+  const j=snap.data();
+  return res.json({success:true,status:j.status,due:j.due||null,actions:releaseActionSpec(j),...(j.status==="failed"?{error:"A previous send failed; you may retry."}:{})});
+ }catch(e){res.status(500).json({message:"Unable to load release notification status"});}
+});
 app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
  try{
  const id=req.body.movieId, mode=req.body.mode;
- if(typeof id!=="string"||!id||id.includes("/")||!["now","release","upcoming","upcoming_later"].includes(mode))return res.status(400).json({message:"Invalid content or mode"});
+ if(typeof id!=="string"||!id||id.includes("/")||id.length>200||!["now","release","upcoming","upcoming_later","cancel_release"].includes(mode))return res.status(400).json({message:"Invalid content or mode"});
+ if(mode==="cancel_release"){
+  const ref=jobs.doc("release_"+id);
+  const status=await db.runTransaction(async t=>{
+   const old=await t.get(ref);if(!old.exists)return "none";
+   const st=old.data().status;
+   if(st==="sent"||st==="sending")throw Error("Notification already sent or processing; it cannot be cancelled.");
+   if(st==="cancelled")return st;
+   t.update(ref,{status:"cancelled",cancelledAt:Date.now(),due:admin.firestore.FieldValue.delete()});
+   return "cancelled";
+  });
+  return res.json({success:true,status,message:"Release notification disabled"});
+ }
  const m=(await db.collection("movies").doc(id).get()).data();if(!m)return res.status(404).json({message:"Content not found"});
  const release=releaseTime(m);if(!Number.isFinite(release))return res.status(400).json({message:"Invalid release date"});
  if(mode==="now"&&release>Date.now())return res.status(400).json({message:"Content is not available yet"});
@@ -230,7 +353,7 @@ app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
 
  const actions=resolveNotificationActions(req.body.actions,id,upcoming);
  const ref=mode==="release"?jobs.doc("release_"+id):jobs.doc();
- await db.runTransaction(async t=>{const old=await t.get(ref);if(old.exists&&["sent","sending"].includes(old.data().status))throw Error("Release notification already sent or processing");t.set(ref,{movieId:id,due,upcoming,status:"pending",createdAt:Date.now(),...(actions===undefined?{}:{actions})});});
+ await db.runTransaction(async t=>{const old=await t.get(ref);if(old.exists&&["sent","sending"].includes(old.data().status))throw Error("Release notification already sent or processing");t.set(ref,{movieId:id,due,upcoming,status:"pending",createdAt:Date.now(),...(actions===undefined?{}:{actions,actionSpec:req.body.actions.map(a=>({kind:a.kind,label:(a.label||"").trim()}))})});});
  res.json({success:true,message:"Notification queued",jobId:ref.id});
  }catch(e){res.status(400).json({message:e.message});}
 });
