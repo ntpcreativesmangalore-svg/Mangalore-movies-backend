@@ -5,7 +5,7 @@
   "scripts": {
     "start": "node index.js",
     "check": "node --check index.js",
-    "test": "node auth-tests.js"
+    "test": "node auth-tests.js && node notification-actions-tests.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

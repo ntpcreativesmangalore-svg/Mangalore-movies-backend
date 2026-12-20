@@ -189,6 +189,32 @@ app.post("/api/admin/plans",auth,adminOnly,async(req,res)=>{
  }catch(e){res.status(500).json({message:e.message});}
 });
 
+// Notification action schema: max three, preset routing, custom label.
+const MM_ACTIONS=Object.freeze({
+ auto:["",""],open:["OPEN APP","home"],watch:["WATCH NOW","movie"],upgrade:["UPGRADE NOW","plans"],
+ explore:["EXPLORE MOVIES","search"],plans:["VIEW PLANS","plans"],update:["UPDATE APP","update"],
+ learn:["LEARN MORE","learn"],reels:["WATCH REELS","reels"],subscribe:["SUBSCRIBE NOW","plans"],
+ support:["HELP & SUPPORT","support"],profile:["MY SPACE","profile"]
+});
+function resolveNotificationActions(input,movieId="",upcoming=false){
+ if(input===undefined)return undefined; // preserve legacy sender behavior
+ if(!Array.isArray(input)||input.length>3)throw Error("Choose up to three action buttons");
+ const movieUrl=movieId&&!upcoming?"mangaloremovies://movie/content?id="+encodeURIComponent(movieId):"";
+ return input.map(item=>{
+  if(!item||typeof item!=="object"||!Object.hasOwn(MM_ACTIONS,item.kind))throw Error("Invalid action type");
+  const [defaultLabel,target]=MM_ACTIONS[item.kind];
+  const route=target==="movie"?movieUrl:target==="learn"?movieUrl||"mangaloremovies://page/home":target?"mangaloremovies://page/"+target:movieUrl||"mangaloremovies://page/home";
+  if(!route)throw Error("WATCH NOW requires available movie content");
+  if(item.label!==undefined&&typeof item.label!=="string")throw Error("Invalid action label");
+  const label=(item.label||"").trim()||defaultLabel||(movieUrl?"WATCH NOW":"OPEN APP");
+  if(label.length>24||/[\u0000-\u001f\u007f]/.test(label))throw Error("Action label must be 1–24 characters without line breaks");
+  return {label,url:route};
+ });
+}
+function notificationActionFields(actions){
+ return Array.isArray(actions)?{actionsJson:JSON.stringify(actions)}:{};
+}
+
 const jobs=db.collection("notification_jobs");
 function releaseTime(m){if(!m.scheduleDate)return 0;const v=String(m.scheduleDate);return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/.test(v)?v:v+"+05:30");}
 app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
@@ -202,8 +228,9 @@ app.post("/api/admin/notifications",auth,adminOnly,async(req,res)=>{
  const due=mode==="upcoming_later"?Date.parse(String(req.body.schedule)+"+05:30"):upcoming?Date.now():Math.max(Date.now(),release);
  if(upcoming&&(!Number.isFinite(due)||release<=due||(mode==="upcoming_later"&&due<=Date.now())))return res.status(400).json({message:"Choose an announcement time before the future release"});
 
+ const actions=resolveNotificationActions(req.body.actions,id,upcoming);
  const ref=mode==="release"?jobs.doc("release_"+id):jobs.doc();
- await db.runTransaction(async t=>{const old=await t.get(ref);if(old.exists&&["sent","sending"].includes(old.data().status))throw Error("Release notification already sent or processing");t.set(ref,{movieId:id,due,upcoming,status:"pending",createdAt:Date.now()});});
+ await db.runTransaction(async t=>{const old=await t.get(ref);if(old.exists&&["sent","sending"].includes(old.data().status))throw Error("Release notification already sent or processing");t.set(ref,{movieId:id,due,upcoming,status:"pending",createdAt:Date.now(),...(actions===undefined?{}:{actions})});});
  res.json({success:true,message:"Notification queued",jobId:ref.id});
  }catch(e){res.status(400).json({message:e.message});}
 });
@@ -215,9 +242,11 @@ app.post("/api/admin/messages",auth,adminOnly,async(req,res)=>{
  if(imageDelivery==="system"&&movieId)return res.status(400).json({message:"Use app delivery for Watch Now"});
  if(!["Announcement","Subscription offer","Maintenance alert","Festival wishes"].includes(kind)||typeof title!=="string"||!title.trim()||title.length>100||typeof body!=="string"||!body.trim()||body.length>500||!["now","later"].includes(mode)||typeof imageUrl!=="string"||imageUrl.length>1000)return res.status(400).json({message:"Invalid message"});
  if(imageUrl){let u;try{u=new URL(imageUrl);}catch{return res.status(400).json({message:"Invalid image URL"});}if(u.protocol!=="https:"||u.username||u.password)return res.status(400).json({message:"Use a public HTTPS image URL"});}
+ let actions;try{actions=resolveNotificationActions(req.body.actions,movieId,false);}catch(e){return res.status(400).json({message:e.message});}
+ if(imageDelivery==="system"&&actions?.length)return res.status(400).json({message:"Choose app notification delivery when using action buttons"});
  const due=mode==="now"?Date.now():Date.parse(String(schedule)+"+05:30");
  if(!Number.isFinite(due)||(mode==="later"&&due<=Date.now()))return res.status(400).json({message:"Choose a future IST time"});
- const ref=jobs.doc();await ref.set({type:"custom",kind,title:title.trim(),body:body.trim(),imageUrl,watchUrl,imageDelivery,due,status:"pending",createdAt:Date.now(),createdBy:req.user.uid});
+ const ref=jobs.doc();await ref.set({type:"custom",kind,title:title.trim(),body:body.trim(),imageUrl,watchUrl,imageDelivery,due,status:"pending",createdAt:Date.now(),createdBy:req.user.uid,...(actions===undefined?{}:{actions})});
  res.json({success:true,jobId:ref.id});
  if(mode==="now")void dispatchNotifications();
  }catch(e){console.error("Custom message:",e.message);res.status(500).json({message:"Unable to queue message"});}
@@ -235,7 +264,7 @@ async function dispatchNotifications(){
  try{
  if(d.data().type==="custom"){
  const j=d.data();
- const payload={topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:j.title,body:j.body,imageUrl:j.imageUrl||"",watchUrl:j.watchUrl||"",notificationId:d.id}};
+ const payload={topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:j.title,body:j.body,imageUrl:j.imageUrl||"",watchUrl:j.watchUrl||"",notificationId:d.id,...notificationActionFields(j.actions)}};
  if(j.imageDelivery==="system"&&j.imageUrl){payload.notification={title:j.title,body:j.body};payload.android.notification={imageUrl:j.imageUrl,channelId:"mangalore_movies_updates",tag:d.id};}
  const messageId=await admin.messaging().send(payload);
  await d.ref.update({status:"sent",messageId,sentAt:Date.now(),due:admin.firestore.FieldValue.delete()});continue;
@@ -248,7 +277,7 @@ async function dispatchNotifications(){
  const slug=String(m.title||"movie").trim().replace(/\s+/g,"-").toLowerCase()||"movie";
  const watchUrl="mangaloremovies://movie/"+encodeURIComponent(slug)+"?id="+encodeURIComponent(id);
  const imageUrl=[m.trailerThumb,m.tuluImg,m.tvSliderImg].find(x=>typeof x==="string"&&x.startsWith("https://"))||"";
- const messageId=await admin.messaging().send({topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:String(m.title||"Mangalore Movies"),body:d.data().upcoming?"Coming soon! Release: "+new Intl.DateTimeFormat("en-IN",{dateStyle:"medium",timeStyle:"short",timeZone:"Asia/Kolkata"}).format(release)+" IST":"Now available! Watch on Mangalore Movies.",imageUrl,watchUrl:d.data().upcoming?"":watchUrl,notificationId:d.id}});
+ const messageId=await admin.messaging().send({topic:"mangalore_movies_all",android:{priority:"high",ttl:3600000},data:{title:String(m.title||"Mangalore Movies"),body:d.data().upcoming?"Coming soon! Release: "+new Intl.DateTimeFormat("en-IN",{dateStyle:"medium",timeStyle:"short",timeZone:"Asia/Kolkata"}).format(release)+" IST":"Now available! Watch on Mangalore Movies.",imageUrl,watchUrl:d.data().upcoming?"":watchUrl,notificationId:d.id,...notificationActionFields(d.data().actions)}});
  await d.ref.update({status:"sent",messageId,sentAt:Date.now(),due:admin.firestore.FieldValue.delete()});
  }catch(e){await d.ref.update({status:"failed",error:String(e.message).slice(0,500),due:admin.firestore.FieldValue.delete()});}
  }
