@@ -527,6 +527,48 @@ app.get("/.well-known/assetlinks.json",(req,res)=>{
 
 // Mobile slot: one server-side session per Firebase account.
 const mobileHash=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)?crypto.createHash('sha256').update(s).digest('hex'):null;
+// Fast login: verify the Firebase Google account, check contact details and
+// check/claim the existing mobile session in one server-side transaction.
+// No new user record or subscription is created by this endpoint.
+app.post("/api/auth/bootstrap", auth, async (req, res) => {
+ noStore(res);
+ const hash = mobileHash(req.body?.secret);
+ const claim = req.body?.claim;
+ if (!hash || typeof claim !== "boolean") return res.status(400).json({message:"Invalid device verification request."});
+ try {
+  const user = await admin.auth().getUser(req.user.uid);
+  if (user.disabled || reservedAccount(user) || !user.emailVerified || !googleProvider(user) ||
+      normalizeEmail(googleProvider(user)?.email) !== normalizeEmail(user.email) ||
+      req.user.firebase?.sign_in_provider !== "google.com")
+   return res.status(403).json({message:"Verify your Google account first."});
+  const profileRef = db.doc("users/" + user.uid);
+  const sessionRef = db.doc("mobile_sessions/" + user.uid);
+  const result = await db.runTransaction(async t => {
+   const profile = await t.get(profileRef);
+   const data = profile.data() || {};
+   const mobile = validContact(data.mobile);
+   // All reads precede writes. Do not replace another device if the
+   // subscriber still needs to complete their contact details.
+   const session = mobile && !claim ? await t.get(sessionRef) : null;
+   if (profile.exists) {
+    const changes = {};
+    if (data.email !== user.email) changes.email = user.email;
+    if (user.displayName && data.name !== user.displayName) changes.name = user.displayName;
+    if (Object.keys(changes).length) t.update(profileRef, changes);
+   }
+   if (!mobile) return {mobile:"",requiresMobile:true};
+   if (claim) {
+    const name = String(req.body.name || "Android mobile").slice(0,100);
+    t.set(sessionRef,{hash,name,loginAt:Date.now()});
+    return {mobile,requiresMobile:false,session:{active:true,name}};
+   }
+   const existing = session?.data();
+   const active = !!existing && existing.hash === hash;
+   return {mobile,requiresMobile:false,session:{active,name:active?existing.name:null}};
+  });
+  return res.json({ok:true,...result});
+ } catch (_) { return res.status(503).json({message:"Unable to verify your account or device. Please retry."}); }
+});
 app.post('/api/session/claim',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const name=String(req.body.name||'Android mobile').slice(0,100);await db.collection('mobile_sessions').doc(req.user.uid).set({hash,name,loginAt:Date.now()});res.json({active:true,name});}catch(e){res.sendStatus(503);}});
 app.post('/api/session/check',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const d=(await db.collection('mobile_sessions').doc(req.user.uid).get()).data();res.set('Cache-Control','no-store').json({active:!!d&&d.hash===hash,name:d?.hash===hash?d.name:null,loginAt:d?.hash===hash?d.loginAt:null});}catch(e){res.sendStatus(503);}});
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
