@@ -249,7 +249,7 @@ app.post("/api/create-order",auth,async(req,res)=>{
  if(!/^\d{10}$/.test(phone))return res.status(400).json({message:"Enter a valid 10-digit mobile number"});
  const id="MM_"+crypto.randomBytes(16).toString("hex");
  const ref=db.doc("payment_orders/"+id);
- await ref.set({uid:req.user.uid,planType:plan,amount,days:year?365:30,status:"PENDING",createdAt:admin.firestore.FieldValue.serverTimestamp()});
+ await ref.set({kind:"subscription",uid:req.user.uid,planType:plan,amount,currency:"INR",environment:env,days:year?365:30,status:"PENDING",createdAt:admin.firestore.FieldValue.serverTimestamp()});
  const page=process.env.PAYMENT_PAGE_URL||"https://mangaloretv.netlify.app/payment.html";
  const url=page+(page.includes("?")?"&":"?")+"order_id="+id;
  const backend=(process.env.PUBLIC_BACKEND_URL||process.env.RENDER_EXTERNAL_URL||"").replace(/\/$/,"");
@@ -268,6 +268,77 @@ function adminOnly(req,res,next){
  if(req.user.email_verified&&req.user.email&&emails.includes(req.user.email.toLowerCase()))return next();
  res.sendStatus(403);
 }
+// Revenue reporting — verified Cashfree orders only, separate reported ad income.
+// No payment or subscription entitlement is changed by these endpoints.
+const mmRevenueMonth=ms=>new Date(ms+19800000).toISOString().slice(0,7);
+const mmRevenueMonthOK=m=>typeof m==='string'&&/^20\d{2}-(0[1-9]|1[0-2])$/.test(m);
+function mmRevenuePaise(amount,max=1000000000){
+ if(typeof amount!=='number'||!Number.isFinite(amount)||amount<0||amount>max)return null;
+ const p=Math.round(amount*100);return Math.abs(amount-p/100)<1e-8&&Number.isSafeInteger(p)?p:null;
+}
+function mmRevenueTime(order){
+ const v=order.activatedAt;
+ const ms=typeof order.activatedAtMs==='number'?order.activatedAtMs:typeof v==='number'?v:v?.toMillis?.();
+ return typeof ms==='number'&&Number.isFinite(ms)&&ms>0&&ms<8640000000000000-19800000?ms:null;
+}
+function mmRevenueBucket(){return {subscriptionsPaise:0,rentalsPaise:0,subscriptionOrders:0,rentalOrders:0};}
+function mmRevenueSummarize(orders,reports,month){
+ const result={production:mmRevenueBucket(),legacy:mmRevenueBucket(),sandbox:mmRevenueBucket(),adsPaise:0,adMonths:0,unknownDateOrders:0,invalidOrders:0,invalidReports:0};
+ for(const o of orders){
+  if(o.status!=='ACTIVE')continue;
+  const kind=o.kind==='rental'?'rental':o.kind==='subscription'||(!o.kind&&['1_day','monthly','1_year'].includes(o.planType))?'subscription':null;
+  const paise=mmRevenuePaise(o.amount,100000);
+  if(!kind||paise===null||paise===0||(o.currency&&o.currency!=='INR')){result.invalidOrders++;continue;}
+  const ms=mmRevenueTime(o);
+  if(!ms){result.unknownDateOrders++;if(month!=='all')continue;}
+  else if(month!=='all'&&mmRevenueMonth(ms)!==month)continue;
+  const e=o.environment==='PRODUCTION'?'production':o.environment==='SANDBOX'?'sandbox':'legacy',b=result[e];
+  if(kind==='rental'){b.rentalsPaise+=paise;b.rentalOrders++;}else{b.subscriptionsPaise+=paise;b.subscriptionOrders++;}
+ }
+ for(const a of reports){
+  if(!mmRevenueMonthOK(a.month)||a.currency!=='INR'||!Number.isSafeInteger(a.amountPaise)||a.amountPaise<0||a.amountPaise>100000000000){result.invalidReports++;continue;}
+  if(month!=='all'&&a.month!==month)continue;
+  result.adsPaise+=a.amountPaise;result.adMonths++;
+ }
+ return result;
+}
+async function mmRevenueRead(query,max=25000){
+ // Bound each Firestore page and never silently truncate a report.
+ const rows=[];let cursor=null;
+ while(true){
+  let q=query.orderBy(admin.firestore.FieldPath.documentId()).limit(500);
+  if(cursor)q=q.startAfter(cursor);
+  const page=await q.get();if(!page.size)break;
+  rows.push(...page.docs.map(d=>d.data()));
+  if(rows.length>max)throw Error('Revenue report exceeds supported size.');
+  if(page.size<500)break;cursor=page.docs[page.docs.length-1];
+ }
+ return rows;
+}
+app.get('/api/admin/revenue',auth,adminOnly,async(req,res)=>{
+ noStore(res);
+ try{
+  const month=String(req.query.month||'all');
+  if(month!=='all'&&!mmRevenueMonthOK(month))return res.status(400).json({success:false,message:'Invalid report month.'});
+  const [orders,reports]=await Promise.all([
+   mmRevenueRead(db.collection('payment_orders').where('status','==','ACTIVE').select('status','kind','planType','amount','activatedAt','activatedAtMs','environment','currency')),
+   mmRevenueRead(db.collection('admin_ad_revenue').select('month','currency','amountPaise'),1200)
+  ]);
+  res.json({success:true,month,currency:'INR',...mmRevenueSummarize(orders,reports,month),reportedMonths:reports.filter(a=>mmRevenueMonthOK(a.month)&&a.currency==='INR'&&Number.isSafeInteger(a.amountPaise)&&a.amountPaise>=0&&a.amountPaise<=100000000000).map(a=>({month:a.month,amountPaise:a.amountPaise})).sort((a,b)=>b.month.localeCompare(a.month)),asOf:Date.now()});
+ }catch(e){console.error('Revenue:',e.message);res.status(503).json({success:false,message:'Unable to load complete revenue report. Try again or contact support.'});}
+});
+app.post('/api/admin/revenue/ads',auth,adminOnly,async(req,res)=>{
+ noStore(res);
+ const month=req.body?.month,paise=mmRevenuePaise(req.body?.amount);
+ if(!mmRevenueMonthOK(month)||month>mmRevenueMonth(Date.now())||paise===null)return res.status(400).json({success:false,message:'Enter a valid month and non-negative INR amount (up to two decimals).'});
+ try{
+  // One record per month: a correction replaces that month's figure rather than adding it twice.
+  await db.doc('admin_ad_revenue/'+month).set({month,amountPaise:paise,currency:'INR',source:'google_ad_manager_manual_report',updatedBy:req.user.uid,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+  res.json({success:true,month,amountPaise:paise});
+ }catch(e){console.error('Ad revenue:',e.message);res.status(503).json({success:false,message:'Unable to save reported ad revenue.'});}
+});
+// End revenue reporting
+
 app.get("/api/admin/plans",auth,adminOnly,async(req,res)=>{try{res.json({success:true,plans:await plans()});}catch(e){res.status(500).json({message:e.message});}});
 app.post("/api/admin/plans",auth,adminOnly,async(req,res)=>{
  try{

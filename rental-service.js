@@ -96,7 +96,7 @@ function install({app,db,admin,auth,adminOnly,cf,env,verify,releaseTime}){
   const phone=String(s.profile.mobile||'').replace(/\D/g,'').replace(/^91(?=\d{10}$)/,'');
   if(!/^\d{10}$/.test(phone))throw error(400,'Add a valid Indian mobile number to your profile.');
   const id='MM_'+crypto.randomBytes(16).toString('hex'),ref=db.doc('payment_orders/'+id);
-  await ref.set({kind:'rental',uid:req.user.uid,movieId:s.id,movieTitle:String(s.movie.title||'Movie'),customerEmail:req.user.email||'',amount:o.price,hours:o.hours,status:'PENDING',createdAt:stamp()});
+  await ref.set({kind:'rental',uid:req.user.uid,movieId:s.id,movieTitle:String(s.movie.title||'Movie'),customerEmail:req.user.email||'',amount:o.price,currency:'INR',environment:env,hours:o.hours,status:'PENDING',createdAt:stamp()});
   const page=process.env.RENT_PAYMENT_PAGE_URL||'https://mangaloretv3.netlify.app/';
   const url=page+(page.includes('?')?'&':'?')+'order_id='+id;
   const backend=(process.env.PUBLIC_BACKEND_URL||process.env.RENDER_EXTERNAL_URL||'').replace(/\/$/,'');
