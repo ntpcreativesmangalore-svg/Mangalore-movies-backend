@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const crypto = require("crypto");
+const rentals = require("./rental-service");
 const { OAuth2Client } = require("google-auth-library");
 const googleVerifier = new OAuth2Client();
 const app = express();
@@ -29,9 +30,10 @@ async function verify(id){
  const ref=db.doc("payment_orders/"+id);
  const snap=await ref.get();if(!snap.exists)throw new Error("Order not recorded by updated backend; contact support for older payments.");
  const o=snap.data();
- if(o.status==="ACTIVE")return;
+ if(o.status==="ACTIVE")return o.kind==="rental"?{kind:"rental",movieId:o.movieId,expiresAt:o.rentalExpiry}:{kind:"subscription"};
  const c=await cf("/orders/"+encodeURIComponent(id));
- if(c.order_status!=="PAID"||c.order_currency!=="INR"||Number(c.order_amount)!==o.amount)throw new Error("Payment not confirmed or amount mismatch");
+ if((c.order_id&&c.order_id!==id)||c.order_status!=="PAID"||c.order_currency!=="INR"||Number(c.order_amount)!==o.amount)throw new Error("Payment not confirmed or amount mismatch");
+ if(o.kind==="rental")return rentals.activate(db,ref,Date.now(),admin.firestore.FieldValue.serverTimestamp());
  await db.runTransaction(async t=>{
  const latest=(await t.get(ref)).data();if(latest.status==="ACTIVE")return;
  const u=db.doc("users/"+o.uid);const d=(await t.get(u)).data()||{};
@@ -42,6 +44,7 @@ async function verify(id){
  t.set(u,{status:"active",planType:o.planType,premiumStart:now,premiumExpiry:expiry,lastOrderId:id,lastPaymentOrderId:id},{merge:true});
  t.set(ref,{status:"ACTIVE",premiumExpiry:expiry,activatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
  });
+ return {kind:"subscription"};
 }
 app.post("/api/webhook/cashfree",express.raw({type:"application/json"}),async(req,res)=>{
  try{
@@ -257,7 +260,7 @@ app.post("/api/create-order",auth,async(req,res)=>{
  }catch(e){console.error("Create order:",e.message);res.status(502).json({success:false,message:e.message});}
 });
 app.post("/api/verify-payment",async(req,res)=>{
- try{await verify(req.body.order_id);res.json({success:true,message:"Premium activated successfully"});}
+ try{const result=await verify(req.body.order_id);res.json({success:true,...result,message:result.kind==="rental"?"Movie rental activated successfully":"Premium activated successfully"});}
  catch(e){res.status(400).json({success:false,message:e.message});}
 });
 function adminOnly(req,res,next){
@@ -483,7 +486,7 @@ let supportRetry=false;setInterval(async()=>{if(supportRetry)return;supportRetry
 app.post("/api/download/authorize",auth,wrap(async(req,res)=>{
  const id=clean(req.body.movieId,100);if(!/^[A-Za-z0-9_-]+$/.test(id))return res.sendStatus(400);
  const m=(await db.collection("movies").doc(id).get()).data();
- const now=Date.now();if(!m||m.downloadEnabled!==true||m.isSeries||!Number.isFinite(releaseTime(m))||releaseTime(m)>now)return res.sendStatus(403);
+ const now=Date.now();if(!m||rentals.managed(m)||m.downloadEnabled!==true||m.isSeries||!Number.isFinite(releaseTime(m))||releaseTime(m)>now)return res.sendStatus(403);
  const url=String(m.downloadUrl||"");let u;try{u=new URL(url)}catch{return res.sendStatus(400)}
  if(u.protocol!=="https:"||u.username||u.password||! /\.(mp4|m3u8)$/i.test(u.pathname))return res.sendStatus(400);
  let expiry=now+7*86400000;
@@ -498,7 +501,7 @@ app.post("/api/order-summary/:id",async(req,res)=>{
  if(!/^MM_[a-f0-9]{32}$/.test(id)||typeof session!=="string"||session.length>4096)return res.sendStatus(400);
  const o=(await db.doc("payment_orders/"+id).get()).data();
  if(!o||o.sessionHash!==crypto.createHash("sha256").update(session).digest("hex"))return res.status(403).json({message:"Please start a new payment from the app."});
- res.set("Cache-Control","no-store").json({success:true,amount:o.amount,planType:o.planType});
+ res.set("Cache-Control","no-store").json(o.kind==="rental"?{success:true,kind:"rental",amount:o.amount,title:o.movieTitle,hours:o.hours,environment:env}:{success:true,amount:o.amount,planType:o.planType});
  }catch(e){res.status(500).json({message:"Order details unavailable"});}
 });
 const shareBase="https://mangaloremovies.online";
@@ -580,4 +583,5 @@ app.post("/api/auth/bootstrap", auth, async (req, res) => {
 });
 app.post('/api/session/claim',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const name=String(req.body.name||'Android mobile').slice(0,100);await db.collection('mobile_sessions').doc(req.user.uid).set({hash,name,loginAt:Date.now()});res.json({active:true,name});}catch(e){res.sendStatus(503);}});
 app.post('/api/session/check',auth,async(req,res)=>{try{const hash=mobileHash(req.body.secret);if(!hash)return res.sendStatus(400);const d=(await db.collection('mobile_sessions').doc(req.user.uid).get()).data();res.set('Cache-Control','no-store').json({active:!!d&&d.hash===hash,name:d?.hash===hash?d.name:null,loginAt:d?.hash===hash?d.loginAt:null});}catch(e){res.sendStatus(503);}});
+rentals.install({app,db,admin,auth,adminOnly,cf,env,verify,releaseTime});
 app.listen(process.env.PORT||3000,()=>console.log("Mangalore Movies backend started"));
