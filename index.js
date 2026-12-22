@@ -268,6 +268,50 @@ function adminOnly(req,res,next){
  if(req.user.email_verified&&req.user.email&&emails.includes(req.user.email.toLowerCase()))return next();
  res.sendStatus(403);
 }
+// Manual app-update metadata. Existing Netlify feed remains the fallback.
+const MM_EXISTING_UPDATE_FEED='https://mangaloremovesautoupdate.netlify.app/update.json';
+const mmUpdateRef=()=>db.doc('app_update_config/current');
+function mmValidateUpdateRelease(input){
+ const versionCode=input?.versionCode,versionName=typeof input?.versionName==='string'?input.versionName.trim():'';
+ const apkUrl=typeof input?.apkUrl==='string'?input.apkUrl.trim():'',releaseNotes=typeof input?.releaseNotes==='string'?input.releaseNotes.trim():'';
+ if(!Number.isInteger(versionCode)||versionCode<1||versionCode>2100000000||!versionName||versionName.length>40||releaseNotes.length>3000)throw Error('Invalid version code, version name or release notes.');
+ let url;try{url=new URL(apkUrl);}catch(_){throw Error('Enter the direct HTTPS APK download URL.');}
+ if(apkUrl.length>2048||url.protocol!=='https:'||!url.hostname||url.username||url.password||url.hash)throw Error('Enter the direct HTTPS APK download URL without credentials or fragment.');
+ if(input?.forceUpdate!==undefined&&typeof input.forceUpdate!=='boolean')throw Error('Force Update must be true or false.');
+ return {versionCode,versionName,apkUrl,releaseNotes,forceUpdate:input?.forceUpdate===true};
+}
+app.get('/api/app-update',async(req,res)=>{
+ noStore(res);
+ try{
+  const snap=await mmUpdateRef().get();
+  if(!snap.exists)return res.status(404).json({success:false,source:'existing_feed'});
+  res.json(mmValidateUpdateRelease(snap.data()));
+ }catch(e){console.error('App update config:',e.message);res.status(503).json({message:'Update information unavailable.'});}
+});
+app.get('/api/admin/app-update',auth,adminOnly,async(req,res)=>{
+ noStore(res);
+ try{
+  const snap=await mmUpdateRef().get();
+  if(snap.exists)return res.json({success:true,source:'admin',feedUrl:MM_EXISTING_UPDATE_FEED,release:mmValidateUpdateRelease(snap.data())});
+  let release=null;
+  try {
+   const r=await fetch(MM_EXISTING_UPDATE_FEED,{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
+   if(r.ok)release=mmValidateUpdateRelease(await r.json());
+  }catch(_){}
+  res.json({success:true,source:'existing_feed',feedUrl:MM_EXISTING_UPDATE_FEED,release});
+ }catch(e){res.status(503).json({success:false,message:'Unable to load app update settings.'});}
+});
+app.post('/api/admin/app-update',auth,adminOnly,async(req,res)=>{
+ noStore(res);
+ try{
+  if(req.body?.useExisting===true){await mmUpdateRef().delete();return res.json({success:true,source:'existing_feed'});}
+  const release=mmValidateUpdateRelease(req.body);
+  await mmUpdateRef().set({...release,updatedBy:req.user.uid,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+  res.json({success:true,source:'admin',release});
+ }catch(e){res.status(400).json({success:false,message:'Unable to save update settings: '+e.message});}
+});
+// End manual app-update metadata.
+
 // Revenue reporting — verified Cashfree orders only, separate reported ad income.
 // No payment or subscription entitlement is changed by these endpoints.
 const mmRevenueMonth=ms=>new Date(ms+19800000).toISOString().slice(0,7);
