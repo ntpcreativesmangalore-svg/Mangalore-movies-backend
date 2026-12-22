@@ -268,46 +268,74 @@ function adminOnly(req,res,next){
  if(req.user.email_verified&&req.user.email&&emails.includes(req.user.email.toLowerCase()))return next();
  res.sendStatus(403);
 }
-// Manual app-update metadata. Existing Netlify feed remains the fallback.
+// Manual app-update metadata. The original JSON feed remains the default.
 const MM_EXISTING_UPDATE_FEED='https://mangaloremovesautoupdate.netlify.app/update.json';
 const mmUpdateRef=()=>db.doc('app_update_config/current');
+function mmUpdateHttps(value,label){
+ const url=typeof value==='string'?value.trim():'';
+ let parsed;try{parsed=new URL(url);}catch(_){throw Error('Enter a valid HTTPS '+label+'.');}
+ if(url.length>2048||parsed.protocol!=='https:'||!parsed.hostname||parsed.username||parsed.password||parsed.hash)throw Error('Enter an HTTPS '+label+' without credentials or fragment.');
+ return url;
+}
+function mmUpdateBool(input,name){
+ if(input?.[name]!==undefined&&typeof input[name]!=='boolean')throw Error(name+' must be true or false.');
+ return input?.[name]===true;
+}
 function mmValidateUpdateRelease(input){
  const versionCode=input?.versionCode,versionName=typeof input?.versionName==='string'?input.versionName.trim():'';
- const apkUrl=typeof input?.apkUrl==='string'?input.apkUrl.trim():'',releaseNotes=typeof input?.releaseNotes==='string'?input.releaseNotes.trim():'';
+ const releaseNotes=typeof input?.releaseNotes==='string'?input.releaseNotes.trim():'';
  if(!Number.isInteger(versionCode)||versionCode<1||versionCode>2100000000||!versionName||versionName.length>40||releaseNotes.length>3000)throw Error('Invalid version code, version name or release notes.');
- let url;try{url=new URL(apkUrl);}catch(_){throw Error('Enter the direct HTTPS APK download URL.');}
- if(apkUrl.length>2048||url.protocol!=='https:'||!url.hostname||url.username||url.password||url.hash)throw Error('Enter the direct HTTPS APK download URL without credentials or fragment.');
- if(input?.forceUpdate!==undefined&&typeof input.forceUpdate!=='boolean')throw Error('Force Update must be true or false.');
- return {versionCode,versionName,apkUrl,releaseNotes,forceUpdate:input?.forceUpdate===true};
+ const apkUrl=mmUpdateHttps(input?.apkUrl,'manual APK download URL');
+ const autoApkUrl=mmUpdateHttps(input?.autoApkUrl===undefined||input.autoApkUrl===''?apkUrl:input.autoApkUrl,'automatic APK download URL');
+ return {versionCode,versionName,apkUrl,autoApkUrl,releaseNotes,forceUpdate:mmUpdateBool(input,'forceUpdate')};
 }
+function mmUpdateSettings(data){
+ if(!data)return {source:'existing_feed',feedUrl:MM_EXISTING_UPDATE_FEED,autoCheck:false,release:null};
+ if(data.mode==='feed')return {source:'custom_feed',feedUrl:mmUpdateHttps(data.feedUrl,'JSON feed URL'),autoCheck:mmUpdateBool(data,'autoCheck'),release:null};
+ return {source:'admin',feedUrl:MM_EXISTING_UPDATE_FEED,autoCheck:mmUpdateBool(data,'autoCheck'),release:mmValidateUpdateRelease(data)};
+}
+// Version 6.7 clients continue to receive the same flat manual release format.
+// A custom JSON feed is supported by the new config route, not older clients.
 app.get('/api/app-update',async(req,res)=>{
  noStore(res);
  try{
-  const snap=await mmUpdateRef().get();
-  if(!snap.exists)return res.status(404).json({success:false,source:'existing_feed'});
-  res.json(mmValidateUpdateRelease(snap.data()));
+  const snap=await mmUpdateRef().get(),config=mmUpdateSettings(snap.exists?snap.data():null);
+  if(!config.release)return res.status(404).json({success:false,source:config.source});
+  res.json(config.release);
  }catch(e){console.error('App update config:',e.message);res.status(503).json({message:'Update information unavailable.'});}
+});
+app.get('/api/app-update/config',async(req,res)=>{
+ noStore(res);
+ try{
+  const snap=await mmUpdateRef().get();
+  res.json(mmUpdateSettings(snap.exists?snap.data():null));
+ }catch(e){res.status(503).json({message:'Update information unavailable.'});}
 });
 app.get('/api/admin/app-update',auth,adminOnly,async(req,res)=>{
  noStore(res);
  try{
-  const snap=await mmUpdateRef().get();
-  if(snap.exists)return res.json({success:true,source:'admin',feedUrl:MM_EXISTING_UPDATE_FEED,release:mmValidateUpdateRelease(snap.data())});
-  let release=null;
-  try {
-   const r=await fetch(MM_EXISTING_UPDATE_FEED,{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
-   if(r.ok)release=mmValidateUpdateRelease(await r.json());
-  }catch(_){}
-  res.json({success:true,source:'existing_feed',feedUrl:MM_EXISTING_UPDATE_FEED,release});
+  const snap=await mmUpdateRef().get(),config=mmUpdateSettings(snap.exists?snap.data():null);
+  // Only the trusted fixed legacy URL is fetched on the server. Custom feed
+  // URLs are delivered to Android and never fetched by this backend.
+  if(config.source==='existing_feed'){
+   try{
+    const r=await fetch(MM_EXISTING_UPDATE_FEED,{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)});
+    if(r.ok)config.release=mmValidateUpdateRelease(await r.json());
+   }catch(_){}
+  }
+  res.json({success:true,...config});
  }catch(e){res.status(503).json({success:false,message:'Unable to load app update settings.'});}
 });
 app.post('/api/admin/app-update',auth,adminOnly,async(req,res)=>{
  noStore(res);
  try{
-  if(req.body?.useExisting===true){await mmUpdateRef().delete();return res.json({success:true,source:'existing_feed'});}
-  const release=mmValidateUpdateRelease(req.body);
-  await mmUpdateRef().set({...release,updatedBy:req.user.uid,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
-  res.json({success:true,source:'admin',release});
+  if(req.body?.useExisting===true){await mmUpdateRef().delete();return res.json({success:true,...mmUpdateSettings(null)});}
+  const autoCheck=mmUpdateBool(req.body,'autoCheck');
+  const data=req.body?.mode==='feed'
+   ?{mode:'feed',feedUrl:mmUpdateHttps(req.body.feedUrl,'JSON feed URL'),autoCheck}
+   :{mode:'release',...mmValidateUpdateRelease(req.body),autoCheck};
+  await mmUpdateRef().set({...data,updatedBy:req.user.uid,updatedAt:admin.firestore.FieldValue.serverTimestamp()});
+  res.json({success:true,...mmUpdateSettings(data)});
  }catch(e){res.status(400).json({success:false,message:'Unable to save update settings: '+e.message});}
 });
 // End manual app-update metadata.
