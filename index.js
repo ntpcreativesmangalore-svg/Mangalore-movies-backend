@@ -536,20 +536,28 @@ app.post("/api/auth/bootstrap", auth, async (req, res) => {
  const claim = req.body?.claim;
  if (!hash || typeof claim !== "boolean") return res.status(400).json({message:"Invalid device verification request."});
  try {
-  const user = await admin.auth().getUser(req.user.uid);
-  if (user.disabled || reservedAccount(user) || !user.emailVerified || !googleProvider(user) ||
-      normalizeEmail(googleProvider(user)?.email) !== normalizeEmail(user.email) ||
-      req.user.firebase?.sign_in_provider !== "google.com")
+  // The middleware already verified the Firebase token. Reject non-Google
+  // sign-in before any database read. The current Auth user still must pass
+  // all original checks before the transaction can return data or write.
+  if (req.user.firebase?.sign_in_provider !== "google.com")
    return res.status(403).json({message:"Verify your Google account first."});
-  const profileRef = db.doc("users/" + user.uid);
-  const sessionRef = db.doc("mobile_sessions/" + user.uid);
+  const profileRef = db.doc("users/" + req.user.uid);
+  const sessionRef = db.doc("mobile_sessions/" + req.user.uid);
   const result = await db.runTransaction(async t => {
-   const profile = await t.get(profileRef);
+   // Read the current Auth record and required Firestore docs concurrently.
+   // A returning device's two documents are batched in the same transaction.
+   const [user, snapshots] = await Promise.all([
+    admin.auth().getUser(req.user.uid),
+    claim ? t.get(profileRef).then(profile => [profile, null]) : t.getAll(profileRef, sessionRef)
+   ]);
+   if (user.disabled || reservedAccount(user) || !user.emailVerified || !googleProvider(user) ||
+       normalizeEmail(googleProvider(user)?.email) !== normalizeEmail(user.email))
+    return {denied:true};
+   const [profile, session] = snapshots;
    const data = profile.data() || {};
    const mobile = validContact(data.mobile);
    // All reads precede writes. Do not replace another device if the
    // subscriber still needs to complete their contact details.
-   const session = mobile && !claim ? await t.get(sessionRef) : null;
    if (profile.exists) {
     const changes = {};
     if (data.email !== user.email) changes.email = user.email;
@@ -566,6 +574,7 @@ app.post("/api/auth/bootstrap", auth, async (req, res) => {
    const active = !!existing && existing.hash === hash;
    return {mobile,requiresMobile:false,session:{active,name:active?existing.name:null}};
   });
+  if (result.denied) return res.status(403).json({message:"Verify your Google account first."});
   return res.json({ok:true,...result});
  } catch (_) { return res.status(503).json({message:"Unable to verify your account or device. Please retry."}); }
 });
