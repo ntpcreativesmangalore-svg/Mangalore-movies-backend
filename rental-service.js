@@ -41,6 +41,21 @@ function privateMedia(m){
  if(!sources.length&&!STREAMS.some(k=>fallback[k]))throw error(400,'Enter at least one movie video URL.');
  return {...fallback,sources};
 }
+// Offline downloads for verified managed titles use only private HTTPS HLS
+// sources. No playback URL or authorization is written to public Firestore.
+function downloadOptions(media){
+ const options=[],seen=new Set();
+ for(const source of [...media.sources,media]){
+  for(const [field,quality] of [['video720','720p'],['video480','480p'],['video1080','1080p'],['videoUrl','Auto']]){
+   const url=source[field];
+   if(!url||seen.has(url))continue;
+   const parsed=new URL(url);
+   if(parsed.protocol!=='https:'||! /\.m3u8$/i.test(parsed.pathname))continue;
+   seen.add(url);options.push({label:String(source.language||'Default').slice(0,100)+' '+quality,url});
+  }
+ }
+ return options;
+}
 function publicMovie(m,selection){
  // Whitelist catalogue fields; never allow playback sources to reach public Firestore.
  const fields=['title','desc','scheduleDate','actionLink','actionLinkedContent','trailerUrl','trailerThumb','skipStart','skipEnd','skipOffset','posterImg','tuluImg','category','inSlider','sliderTag','tvSliderImg','bgImg','logoImg','meta'];
@@ -86,6 +101,23 @@ function install({app,db,admin,auth,adminOnly,cf,env,verify,releaseTime}){
   const media=(await db.doc('movie_rental_sources/'+s.id).get()).data();
   if(!media)throw error(503,'Movie playback is temporarily unavailable.');
   res.json({...response(s),media:privateMedia(media)});
+ }));
+ app.post('/api/rent/download',auth,guarded(async(req,res)=>{
+  const s=await state(req);
+  // Rent-only still requires a paid rental, even for active subscribers.
+  // Free access alone does not grant an offline copy.
+  if(!s.allowed||!['rental','subscription'].includes(s.accessType))throw error(403,'Active rental or eligible subscription required.');
+  const media=(await db.doc('movie_rental_sources/'+s.id).get()).data();
+  if(!media)throw error(503,'Movie downloads are temporarily unavailable.');
+  const options=downloadOptions(privateMedia(media));
+  if(!options.length)throw error(409,'No downloadable HTTPS HLS source is available for this movie.');
+  const now=Date.now();
+  // A rental download lasts only for the remaining paid window. Ordinary
+  // subscription downloads retain their existing seven-day maximum.
+  const expiresAt=s.accessType==='rental'?s.expiresAt:Math.min(s.expiresAt,now+7*86400000);
+  if(!Number.isFinite(expiresAt)||expiresAt<=now)throw error(403,'Movie access has expired.');
+  res.json({success:true,uid:req.user.uid,movieId:s.id,title:String(s.movie.title||'Movie').slice(0,300),
+   accessType:s.accessType,serverNow:now,expiresAt,options});
  }));
  app.post('/api/rent/create-order',auth,guarded(async(req,res)=>{
   if(!enabled())throw error(503,'Movie rentals are not enabled yet.');
